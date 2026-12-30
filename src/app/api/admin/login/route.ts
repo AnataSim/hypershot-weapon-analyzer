@@ -1,56 +1,95 @@
 import { NextResponse } from "next/server";
+import { safeJsonParse } from "@/lib/safeUrl";
 import {
   aes256GcmDecrypt,
-  assertSameOrigin,
-  buildSessionCookieHeader,
-  checkRateLimit,
+  assertStrictRequestSecurity,
+  buildSessionCookieHeaders,
+  checkFastRateLimit,
   computeEcdhSharedSecret,
-  consumeEcdhChallenge,
+  consumeEcdhChallengeDistributed,
   createAdminSessionCookieValue,
   deriveHkdfKeys,
-  getClientIp,
+  getAdminCodeFingerprint,
+  getClientIpHash,
+  PayloadTooLargeError,
+  readBodyBounded,
   SECURITY_HEADERS,
   SESSION_TTL_SECONDS,
-  validateTimestampAndNonce,
+  validateTimestampAndNonceDistributed,
   verifyAdminCodeConstantTime,
   verifyRequestHmac,
   type AesGcmEnvelope
 } from "@/lib/server/security";
+import {
+  checkDistributedLoginLockout,
+  claimSingleUseTokenAtomically,
+  clearDistributedLoginFailures,
+  isCodeAlreadyConsumed,
+  recordDistributedLoginFailure,
+  registerActiveAdminSession
+} from "@/lib/server/firestoreAdmin";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(req: Request) {
-  if (!assertSameOrigin(req)) {
-    return NextResponse.json({ error: "Cross-origin request blocked." }, { status: 403, headers: SECURITY_HEADERS });
+  const sec = assertStrictRequestSecurity(req, true);
+  if (!sec.ok) {
+    return NextResponse.json({ error: sec.error }, { status: 403, headers: SECURITY_HEADERS });
   }
 
-  const ip = getClientIp(req);
-  if (!checkRateLimit(`login:${ip}`, 8, 15 * 60 * 1000)) {
+  const ipHash = getClientIpHash(req);
+  if (!checkFastRateLimit(`login:${ipHash}`, 6, 15 * 60 * 1000)) {
     return NextResponse.json(
-      { error: "Too many failed attempts. Try again in 15 minutes." },
+      { error: "Too many login attempts. Locked for 15 minutes." },
       { status: 429, headers: SECURITY_HEADERS }
     );
   }
 
-  const tsNonce = validateTimestampAndNonce(req.headers.get("x-hs-timestamp"), req.headers.get("x-hs-nonce"));
+  // Distributed cross-instance brute-force lockout check
+  try {
+    const lockout = await checkDistributedLoginLockout(ipHash);
+    if (!lockout.allowed) {
+      return NextResponse.json(
+        { error: `Account login temporarily locked. Try again in ${lockout.retryAfterSec || 900}s.` },
+        { status: 429, headers: SECURITY_HEADERS }
+      );
+    }
+  } catch {
+    return NextResponse.json(
+      { error: "Security state verification unavailable." },
+      { status: 503, headers: SECURITY_HEADERS }
+    );
+  }
+
+  let rawBody: string;
+  try {
+    rawBody = await readBodyBounded(req, 16_384);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return NextResponse.json({ error: "Payload too large." }, { status: 413, headers: SECURITY_HEADERS });
+    }
+    return NextResponse.json({ error: "Failed to read request body." }, { status: 400, headers: SECURITY_HEADERS });
+  }
+
+  const tsNonce = await validateTimestampAndNonceDistributed(
+    "login",
+    req.headers.get("x-hs-timestamp"),
+    req.headers.get("x-hs-nonce")
+  );
   if (!tsNonce.ok) {
     return NextResponse.json({ error: tsNonce.error }, { status: 401, headers: SECURITY_HEADERS });
   }
 
   const providedSig = req.headers.get("x-hs-signature") || "";
-  const rawBody = await req.text();
-  if (rawBody.length > 16_384) {
-    return NextResponse.json({ error: "Payload too large." }, { status: 413, headers: SECURITY_HEADERS });
-  }
 
   let parsedBody: {
     challengeToken?: string;
-    clientPublicKeyJwk?: JsonWebKey;
+    clientPublicKeyJwk?: unknown;
     encrypted?: AesGcmEnvelope;
   };
   try {
-    parsedBody = JSON.parse(rawBody);
+    parsedBody = safeJsonParse(rawBody);
   } catch {
     return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400, headers: SECURITY_HEADERS });
   }
@@ -60,9 +99,10 @@ export async function POST(req: Request) {
   }
 
   try {
-    const ch = consumeEcdhChallenge(parsedBody.challengeToken);
+    const ch = await consumeEcdhChallengeDistributed(parsedBody.challengeToken);
     const sharedSecret = computeEcdhSharedSecret(ch.privJwk, parsedBody.clientPublicKeyJwk);
-    const { encKey, macKey } = deriveHkdfKeys(sharedSecret, `${ch.nonce}:${tsNonce.nonce}`, "hs:login:v1");
+    const { encKey, macKey } = deriveHkdfKeys(sharedSecret, `${ch.nonce}:${tsNonce.nonce}`, "hs:login:v2");
+    sharedSecret.fill(0);
 
     const sigOk = verifyRequestHmac(
       macKey,
@@ -74,26 +114,72 @@ export async function POST(req: Request) {
       providedSig
     );
     if (!sigOk) {
-      return NextResponse.json({ error: "Invalid HMAC-SHA256 request signature." }, { status: 401, headers: SECURITY_HEADERS });
+      await recordDistributedLoginFailure(ipHash).catch(() => {});
+      return NextResponse.json({ error: "Invalid request authentication signature." }, { status: 401, headers: SECURITY_HEADERS });
     }
 
     const aad = `POST:/api/admin/login:${tsNonce.timestamp}:${tsNonce.nonce}`;
     const decryptedText = aes256GcmDecrypt(parsedBody.encrypted, encKey, aad);
-    const inner = JSON.parse(decryptedText) as { code?: string };
+    const inner = safeJsonParse<{ code?: unknown }>(decryptedText);
 
-    if (typeof inner.code !== "string" || !verifyAdminCodeConstantTime(inner.code)) {
-      return NextResponse.json({ error: "Invalid 16-character cryptographic code." }, { status: 401, headers: SECURITY_HEADERS });
+    const codeFingerprint = getAdminCodeFingerprint();
+    if (!codeFingerprint) {
+      return NextResponse.json({ error: "Admin authentication is not configured." }, { status: 503, headers: SECURITY_HEADERS });
     }
 
-    const { cookieValue, session } = createAdminSessionCookieValue();
+    // Always execute constant-time scrypt before branching on consumption state to prevent timing leaks
+    const codeValid = verifyAdminCodeConstantTime(inner.code);
+    const alreadyUsed = await isCodeAlreadyConsumed(codeFingerprint);
+
+    if (!codeValid) {
+      await recordDistributedLoginFailure(ipHash).catch(() => {});
+      return NextResponse.json(
+        { error: "Invalid or expired 16-character cryptographic code." },
+        { status: 401, headers: SECURITY_HEADERS }
+      );
+    }
+
+    if (alreadyUsed) {
+      return NextResponse.json(
+        { error: "This one-time cryptographic code has already been used and is now expired." },
+        { status: 401, headers: SECURITY_HEADERS }
+      );
+    }
+
+    // Atomically burn/expire this 16-char code globally across all serverless instances
+    const { cookieValue, session, sidHashHex } = createAdminSessionCookieValue();
+    const claimed = await claimSingleUseTokenAtomically("consumedCodes", codeFingerprint, {
+      status: "consumed",
+      consumedByIpHash: ipHash,
+      sidHash: sidHashHex
+    });
+
+    if (!claimed) {
+      return NextResponse.json(
+        { error: "This one-time cryptographic code has already been used and is now expired." },
+        { status: 401, headers: SECURITY_HEADERS }
+      );
+    }
+
+    // Register active session server-side (invalidates any previous session cookie globally)
+    await Promise.all([
+      registerActiveAdminSession(sidHashHex, session.exp),
+      clearDistributedLoginFailures(ipHash)
+    ]);
+
     const res = NextResponse.json(
       { isAdmin: true, channelSecretB64: session.channelSecretB64 },
       { status: 200, headers: SECURITY_HEADERS }
     );
-    res.headers.set("Set-Cookie", buildSessionCookieHeader(cookieValue, SESSION_TTL_SECONDS));
+    for (const c of buildSessionCookieHeaders(req, cookieValue, SESSION_TTL_SECONDS)) {
+      res.headers.append("Set-Cookie", c);
+    }
     return res;
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : "Authentication verification failed.";
-    return NextResponse.json({ error: msg }, { status: 401, headers: SECURITY_HEADERS });
+  } catch {
+    await recordDistributedLoginFailure(ipHash).catch(() => {});
+    return NextResponse.json(
+      { error: "Authentication verification failed." },
+      { status: 401, headers: SECURITY_HEADERS }
+    );
   }
 }

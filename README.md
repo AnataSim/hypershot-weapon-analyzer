@@ -25,24 +25,26 @@ Live production URL: https://hypershot-weapon-analyzer.vercel.app
 - **Data-Center Comparator, Tier List & Event Templates**
   - Logo-based searchable weapon picker, Smart Comparator overall verdict, 6-stat radar overlay, 10-shot spread line comparison, stud falloff comparison chart, and head-to-head table.
   - Tier List with hover telemetry cards, Event / Battlepass / Bundle template pages with custom themes, Discord text export, and 2x PNG frame export.
-- **Local OCR & Catalog Photo Matcher (Optional Local Mode)**
-  - Python digit-recognition OCR (`ocr_weapon.py` + `hypershot_digit_model.joblib`) and Rust `hsvalues.com` strict 1-to-1 weapon photo matcher (`rust-engine/src/matcher.rs`).
+- **Serverless Screenshot OCR & Catalog Photo Matcher (Vercel + Local)**
+  - Serverless Node.js digit-recognition OCR (`/api/analyze-image`) combining `sharp`, `tesseract.js`, an exported Hypershot MLP Glyph Classifier (`digitMlpModel.json`), HSV 10-bar yellow spread detection, and a ramp-plateau solver (authenticated Admin-only).
+  - Strict 1-to-1 `hsvalues.com` weapon photo & rarity matcher (`/api/weapon-image`, `/api/weapon-images/sync`) mirrored across Rust (`rust-engine/src/matcher.rs`) and Node.js (`src/lib/server/weaponCatalog.ts`).
 
 ## Security Architecture (Admin vs Visitor)
 
 The app separates public read-only visitors from admin mutations:
 
 - **Visitor Mode (Default)**: Real-time read-only access to Firestore (`weapons`, `templatePages`, `appConfig/calibration`). All admin buttons (`+ Add Weapon`, `Edit`, `Delete`, `Nerf/Buff`, `Import`, `Calibration`, template creation/editing) are hidden from the UI and blocked server-side.
-- **16-Character Cryptographic Admin Code**:
-  - Verified server-side via `crypto.scryptSync` (`N=16384, r=8, p=1`) + `crypto.timingSafeEqual` against a salted hash stored only in Vercel Secret environment variables (`ADMIN_CODE_HASH`).
-  - Login performs an ephemeral **ECDH P-256** key exchange (`/api/admin/challenge`) + **HKDF-SHA256** key derivation so the code never travels in plaintext inside the request body.
-  - Successful verification issues an **AES-256-GCM sealed `HttpOnly; Secure; SameSite=Strict` cookie** (30-day persistence), keeping Admin mode active by default across page reloads until signed out.
+- **One-Time 16-Character Cryptographic Admin Code**:
+  - Verified server-side in constant time via `crypto.scryptSync` (`N=16384, r=8, p=1`) + `crypto.timingSafeEqual` against a salted hash stored only in Vercel Secret environment variables (`ADMIN_CODE_HASH`).
+  - **Single-Use Atomic Expiration**: On first valid sign-in, the code fingerprint is atomically claimed in Firestore (`_adminSecurity/consumedCodes/{fingerprint}`, `exists: false`) across all serverless instances so a used or exposed code immediately expires and can never be replayed. Rotate to a fresh one-time 16-char code anytime via `node scripts/rotate-admin-code.mjs --push-vercel`.
+  - Login performs an ephemeral **ECDH P-256** key exchange (`/api/admin/challenge`) + **HKDF-SHA256** key derivation so the code never travels in plaintext inside the request body, protected by cross-instance brute-force lockouts (`_adminSecurity/lockouts`).
+  - Successful verification issues an **AES-256-GCM sealed `__Host-hs_admin_sess` (`HttpOnly; Secure; SameSite=Strict; Path=/`) cookie** (30-day persistence) backed by a server-side session registry (`_adminSecurity/activeSession`) for instant global revocation on sign-out.
 - **AES-256-GCM Payload Encryption + HMAC-SHA256 Request Authentication**:
-  - Every `/api/admin/login` and `/api/admin/mutate` request derives fresh per-request 256-bit `encKey` and `macKey` via **HKDF-SHA256** using a random 128-bit nonce.
+  - Every `/api/admin/login` and `/api/admin/mutate` request derives fresh per-request 256-bit `encKey` and `macKey` via **HKDF-SHA256** using a random 144-bit CSPRNG nonce.
   - Payloads are encrypted with **AES-256-GCM** (random 96-bit IV, 128-bit auth tag, AAD bound to `METHOD:PATH:TIMESTAMP:NONCE`).
-  - Requests are authenticated with **HMAC-SHA256** (`X-HS-Timestamp`, `X-HS-Nonce`, `X-HS-Signature`) verified in constant time with a `+/- 60s` timestamp skew window, single-use nonce replay guard, same-origin check, and per-IP rate limiting.
-- **Firestore Security Rules (`firestore.rules`)**:
-  - Public `allow read: if true` on catalog collections; writes are strictly locked to the server-only Firebase Admin service UID with field whitelisting (`hasOnly`), type/enum/size bounds, and default-deny on all other paths.
+  - Requests are authenticated with **HMAC-SHA256** (`X-HS-Timestamp`, `X-HS-Nonce`, `X-HS-Signature`, `X-HS-Requested-With`, `Sec-Fetch-Site`, and `Origin`/`Host` verification) verified in constant time with a `+/- 60s` timestamp skew window and distributed atomic nonce replay protection (`_adminSecurity/replays`).
+- **Firestore Security Rules (`firestore.rules`) & Browser Hardening (`vercel.json`)**:
+  - Public `allow read: if true` on catalog collections; writes and `_adminSecurity/**` are strictly locked to the dedicated server-only Firebase Admin service UID with field whitelisting (`hasOnly`), HTTPS/raster-only image URL checks (blocking `http://`, private IPs, and `data:image/svg+xml`), prototype-pollution stripping, and strict `Content-Security-Policy` headers.
 
 ## Project Structure
 

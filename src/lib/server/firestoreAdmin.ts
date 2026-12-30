@@ -1,8 +1,10 @@
 // Server-only Firestore REST client authenticated as the dedicated Firebase Admin service user.
-// Never imported by client components; uses server-only env vars FIREBASE_ADMIN_EMAIL & FIREBASE_ADMIN_PASSWORD.
+// Includes atomic distributed locks (`exists: false`), optimistic concurrency (`updateTime`),
+// one-time admin code burn, server-side session revocation, and cross-instance brute-force lockouts.
 
 const PROJECT_ID = "hypershot-weapon-analyzer";
-const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents`;
+const DOCS_ROOT = `projects/${PROJECT_ID}/databases/(default)/documents`;
+const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/${DOCS_ROOT}`;
 
 interface CachedToken {
   idToken: string;
@@ -33,8 +35,7 @@ async function getServiceIdToken(): Promise<string> {
     }
   );
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Firebase service auth failed (${res.status}): ${errText.slice(0, 180)}`);
+    throw new Error(`Firebase service authentication failed (${res.status}).`);
   }
   const data = (await res.json()) as { idToken: string; expiresIn: string };
   const ttlSec = Math.max(300, Number(data.expiresIn) || 3600);
@@ -55,12 +56,8 @@ type FirestoreValue =
   | { mapValue: { fields?: Record<string, FirestoreValue> } };
 
 function toFirestoreValue(val: unknown): FirestoreValue {
-  if (val === null || val === undefined) {
-    return { nullValue: null };
-  }
-  if (typeof val === "boolean") {
-    return { booleanValue: val };
-  }
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === "boolean") return { booleanValue: val };
   if (typeof val === "number") {
     if (!Number.isFinite(val)) return { nullValue: null };
     if (Number.isInteger(val) && Math.abs(val) <= Number.MAX_SAFE_INTEGER) {
@@ -68,20 +65,14 @@ function toFirestoreValue(val: unknown): FirestoreValue {
     }
     return { doubleValue: val };
   }
-  if (typeof val === "string") {
-    return { stringValue: val };
-  }
+  if (typeof val === "string") return { stringValue: val };
   if (Array.isArray(val)) {
-    return {
-      arrayValue: {
-        values: val.map((item) => toFirestoreValue(item))
-      }
-    };
+    return { arrayValue: { values: val.map((item) => toFirestoreValue(item)) } };
   }
   if (typeof val === "object") {
     const fields: Record<string, FirestoreValue> = {};
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      if (v !== undefined) {
+      if (v !== undefined && k !== "__proto__" && k !== "constructor" && k !== "prototype") {
         fields[k] = toFirestoreValue(v);
       }
     }
@@ -90,22 +81,239 @@ function toFirestoreValue(val: unknown): FirestoreValue {
   return { stringValue: String(val) };
 }
 
+function fromFirestoreValue(v: Record<string, unknown> | undefined): unknown {
+  if (!v) return null;
+  if ("nullValue" in v) return null;
+  if ("booleanValue" in v) return Boolean(v.booleanValue);
+  if ("integerValue" in v) return Number(v.integerValue);
+  if ("doubleValue" in v) return Number(v.doubleValue);
+  if ("stringValue" in v) return String(v.stringValue);
+  if ("arrayValue" in v) {
+    const arr = (v.arrayValue as { values?: Record<string, unknown>[] })?.values || [];
+    return arr.map((item) => fromFirestoreValue(item));
+  }
+  if ("mapValue" in v) {
+    const fields = (v.mapValue as { fields?: Record<string, Record<string, unknown>> })?.fields || {};
+    const out: Record<string, unknown> = {};
+    for (const [k, fv] of Object.entries(fields)) {
+      if (k !== "__proto__" && k !== "constructor" && k !== "prototype") {
+        out[k] = fromFirestoreValue(fv);
+      }
+    }
+    return out;
+  }
+  return null;
+}
+
 function toFirestoreDocument(data: Record<string, unknown>): { fields: Record<string, FirestoreValue> } {
   const fields: Record<string, FirestoreValue> = {};
   for (const [k, v] of Object.entries(data)) {
-    if (v !== undefined) {
+    if (v !== undefined && k !== "__proto__" && k !== "constructor" && k !== "prototype") {
       fields[k] = toFirestoreValue(v);
     }
   }
   return { fields };
 }
 
-function assertSafeDocId(id: string): string {
+const SAFE_DOC_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+export function assertSafeDocId(id: string): string {
   const clean = id.trim();
-  if (!clean || clean.length > 128 || clean.includes("/") || clean === "." || clean === "..") {
-    throw new Error("Invalid document ID.");
+  if (!SAFE_DOC_ID_RE.test(clean)) {
+    throw new Error("Invalid document ID format.");
   }
   return clean;
+}
+
+async function getPrivateSecurityDoc(subPath: string): Promise<{
+  exists: boolean;
+  data: Record<string, unknown>;
+  updateTime?: string;
+}> {
+  const token = await getServiceIdToken();
+  const res = await fetch(`${FIRESTORE_BASE}/_adminSecurity/${subPath}`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store"
+  });
+  if (res.status === 404) {
+    return { exists: false, data: {} };
+  }
+  if (!res.ok) {
+    throw new Error(`Security state read failed (${res.status}).`);
+  }
+  const raw = (await res.json()) as {
+    fields?: Record<string, Record<string, unknown>>;
+    updateTime?: string;
+  };
+  const out: Record<string, unknown> = {};
+  for (const [k, fv] of Object.entries(raw.fields || {})) {
+    out[k] = fromFirestoreValue(fv);
+  }
+  return { exists: true, data: out, updateTime: raw.updateTime };
+}
+
+/**
+ * Globally atomic one-time claim using Firestore `currentDocument: { exists: false }`.
+ * Returns `true` strictly once across all serverless instances/regions, and `false` if already claimed.
+ */
+export async function claimSingleUseTokenAtomically(
+  bucket: "consumedCodes" | "replays",
+  tokenHashHex: string,
+  metadata: Record<string, unknown>
+): Promise<boolean> {
+  if (!/^[0-9a-f]{64}$/.test(tokenHashHex)) {
+    throw new Error("Invalid token hash.");
+  }
+  const token = await getServiceIdToken();
+  const docName = `${DOCS_ROOT}/_adminSecurity/${bucket}/${tokenHashHex}`;
+  const res = await fetch(`${FIRESTORE_BASE}:commit`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: {
+            name: docName,
+            fields: toFirestoreDocument({ ...metadata, claimedAt: Date.now() }).fields
+          },
+          currentDocument: { exists: false }
+        }
+      ]
+    })
+  });
+
+  if (res.ok) return true;
+  // HTTP 400 FAILED_PRECONDITION or 409 ALREADY_EXISTS means another request already claimed it
+  if (res.status === 400 || res.status === 409) {
+    return false;
+  }
+  throw new Error(`Atomic token claim failed (${res.status}).`);
+}
+
+export async function isCodeAlreadyConsumed(codeFingerprintHex: string): Promise<boolean> {
+  if (!/^[0-9a-f]{64}$/.test(codeFingerprintHex)) return true;
+  const doc = await getPrivateSecurityDoc(`consumedCodes/${codeFingerprintHex}`);
+  return doc.exists;
+}
+
+// Persistent cross-instance failed-login tracker & lockout
+export async function checkDistributedLoginLockout(ipHashHex: string): Promise<{
+  allowed: boolean;
+  retryAfterSec?: number;
+}> {
+  const now = Date.now();
+  const [ipDoc, globalDoc] = await Promise.all([
+    getPrivateSecurityDoc(`lockouts/ip_${ipHashHex}`),
+    getPrivateSecurityDoc("lockouts/global_login")
+  ]);
+
+  const ipLockedUntil = Number(ipDoc.data.lockedUntil || 0);
+  if (ipLockedUntil > now) {
+    return { allowed: false, retryAfterSec: Math.ceil((ipLockedUntil - now) / 1000) };
+  }
+  const globalLockedUntil = Number(globalDoc.data.lockedUntil || 0);
+  if (globalLockedUntil > now) {
+    return { allowed: false, retryAfterSec: Math.ceil((globalLockedUntil - now) / 1000) };
+  }
+  return { allowed: true };
+}
+
+export async function recordDistributedLoginFailure(ipHashHex: string): Promise<void> {
+  const token = await getServiceIdToken();
+  const now = Date.now();
+  const windowMs = 15 * 60 * 1000;
+
+  const updateBucket = async (docKey: string, maxAttempts: number) => {
+    const cur = await getPrivateSecurityDoc(`lockouts/${docKey}`);
+    const windowStart = Number(cur.data.windowStart || 0);
+    const inWindow = now - windowStart < windowMs;
+    const fails = (inWindow ? Number(cur.data.fails || 0) : 0) + 1;
+    const lockedUntil = fails >= maxAttempts ? now + windowMs : 0;
+
+    await fetch(`${FIRESTORE_BASE}/_adminSecurity/lockouts/${docKey}`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(
+        toFirestoreDocument({
+          fails,
+          windowStart: inWindow ? windowStart : now,
+          lockedUntil,
+          updatedAt: now
+        })
+      )
+    });
+  };
+
+  await Promise.all([
+    updateBucket(`ip_${ipHashHex}`, 5),
+    updateBucket("global_login", 20)
+  ]);
+}
+
+export async function clearDistributedLoginFailures(ipHashHex: string): Promise<void> {
+  const token = await getServiceIdToken();
+  await fetch(`${FIRESTORE_BASE}/_adminSecurity/lockouts/ip_${ipHashHex}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` }
+  }).catch(() => {});
+}
+
+// Server-side active Admin session registry (enables instant post-logout revocation across all regions)
+let cachedActiveSession: { sidHash: string | null; expSec: number; fetchedAt: number } | null = null;
+
+export async function registerActiveAdminSession(sidHashHex: string, expSec: number): Promise<void> {
+  const token = await getServiceIdToken();
+  await fetch(`${FIRESTORE_BASE}/_adminSecurity/activeSession`, {
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(
+      toFirestoreDocument({
+        sidHash: sidHashHex,
+        expSec,
+        updatedAt: Date.now()
+      })
+    )
+  });
+  cachedActiveSession = { sidHash: sidHashHex, expSec, fetchedAt: Date.now() };
+}
+
+export async function revokeActiveAdminSession(): Promise<void> {
+  cachedActiveSession = { sidHash: null, expSec: 0, fetchedAt: Date.now() };
+  const token = await getServiceIdToken();
+  await fetch(`${FIRESTORE_BASE}/_adminSecurity/activeSession`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` }
+  }).catch(() => {});
+}
+
+export async function verifyServerSideSessionActive(
+  sidHashHex: string,
+  bypassCache = false
+): Promise<boolean> {
+  const now = Date.now();
+  const nowSec = Math.floor(now / 1000);
+  if (!bypassCache && cachedActiveSession && now - cachedActiveSession.fetchedAt < 3_000) {
+    return cachedActiveSession.sidHash === sidHashHex && cachedActiveSession.expSec > nowSec;
+  }
+  const doc = await getPrivateSecurityDoc("activeSession");
+  if (!doc.exists) {
+    cachedActiveSession = { sidHash: null, expSec: 0, fetchedAt: now };
+    return false;
+  }
+  const storedHash = typeof doc.data.sidHash === "string" ? doc.data.sidHash : null;
+  const expSec = Number(doc.data.expSec || 0);
+  cachedActiveSession = { sidHash: storedHash, expSec, fetchedAt: now };
+  return storedHash === sidHashHex && expSec > nowSec;
 }
 
 export async function adminSetDoc(
@@ -128,8 +336,7 @@ export async function adminSetDoc(
   });
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Firestore write failed (${res.status}): ${errText.slice(0, 240)}`);
+    throw new Error(`Firestore write rejected (${res.status}).`);
   }
 }
 
@@ -145,8 +352,7 @@ export async function adminDeleteDoc(
     headers: { Authorization: `Bearer ${token}` }
   });
   if (!res.ok && res.status !== 404) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Firestore delete failed (${res.status}): ${errText.slice(0, 240)}`);
+    throw new Error(`Firestore delete rejected (${res.status}).`);
   }
 }
 
@@ -161,7 +367,7 @@ export async function adminBatchSetWeapons(weapons: Record<string, unknown>[]): 
       const id = assertSafeDocId(String(w.id || ""));
       return {
         update: {
-          name: `projects/${PROJECT_ID}/databases/(default)/documents/weapons/${id}`,
+          name: `${DOCS_ROOT}/weapons/${id}`,
           fields: toFirestoreDocument({ ...w, updatedAt: now }).fields
         }
       };
@@ -177,8 +383,7 @@ export async function adminBatchSetWeapons(weapons: Record<string, unknown>[]): 
     });
 
     if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(`Firestore batch commit failed (${res.status}): ${errText.slice(0, 240)}`);
+      throw new Error(`Firestore batch commit rejected (${res.status}).`);
     }
   }
 }

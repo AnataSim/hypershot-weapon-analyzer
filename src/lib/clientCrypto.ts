@@ -1,8 +1,8 @@
 // Browser-side Web Crypto API (ECDH P-256 + HKDF-SHA256 + AES-256-GCM + HMAC-SHA256).
-// Zero secrets or keys are hardcoded here; all session keys are derived dynamically over TLS
-// and held only in JS module memory (never written to localStorage/sessionStorage).
+// Zero secrets or keys are hardcoded here; session channel secret stays solely in JS module memory.
 
 let activeChannelSecretBytes: Uint8Array | null = null;
+const CUSTOM_SECURITY_HEADER = "Hypershot-WebCrypto";
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -28,7 +28,7 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 
 function randomNonce(): string {
-  const raw = new Uint8Array(16);
+  const raw = new Uint8Array(18); // 24 base64url chars (144-bit CSPRNG nonce)
   crypto.getRandomValues(raw);
   return bytesToBase64(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
@@ -113,7 +113,10 @@ export async function checkAdminSession(): Promise<{ isAdmin: boolean }> {
     const res = await fetch("/api/admin/session", {
       method: "GET",
       credentials: "same-origin",
-      cache: "no-store"
+      cache: "no-store",
+      headers: {
+        "X-HS-Requested-With": CUSTOM_SECURITY_HEADER
+      }
     });
     if (!res.ok) {
       activeChannelSecretBytes = null;
@@ -142,7 +145,10 @@ export async function loginWithAdminCode(code: string): Promise<{ isAdmin: boole
   const chRes = await fetch("/api/admin/challenge", {
     method: "GET",
     credentials: "same-origin",
-    cache: "no-store"
+    cache: "no-store",
+    headers: {
+      "X-HS-Requested-With": CUSTOM_SECURITY_HEADER
+    }
   });
   if (!chRes.ok) {
     const err = await chRes.json().catch(() => ({}));
@@ -156,7 +162,13 @@ export async function loginWithAdminCode(code: string): Promise<{ isAdmin: boole
 
   // 2. Generate ephemeral client ECDH P-256 keypair and derive shared secret
   const clientPair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
-  const clientPublicKeyJwk = await crypto.subtle.exportKey("jwk", clientPair.publicKey);
+  const exportedJwk = await crypto.subtle.exportKey("jwk", clientPair.publicKey);
+  const clientPublicKeyJwk: JsonWebKey = {
+    kty: "EC",
+    crv: "P-256",
+    x: exportedJwk.x,
+    y: exportedJwk.y
+  };
   const serverPubKey = await crypto.subtle.importKey(
     "jwk",
     ch.serverPublicKeyJwk,
@@ -175,7 +187,7 @@ export async function loginWithAdminCode(code: string): Promise<{ isAdmin: boole
   const timestamp = String(Date.now());
   const nonce = randomNonce();
   const path = "/api/admin/login";
-  const { encKey, macKey } = await deriveChannelKeys(sharedBytes, `${ch.challengeNonce}:${nonce}`, "hs:login:v1");
+  const { encKey, macKey } = await deriveChannelKeys(sharedBytes, `${ch.challengeNonce}:${nonce}`, "hs:login:v2");
 
   // 4. Encrypt sensitive code with AES-256-GCM (AAD-bound) and sign request with HMAC-SHA256
   const aad = `POST:${path}:${timestamp}:${nonce}`;
@@ -186,12 +198,14 @@ export async function loginWithAdminCode(code: string): Promise<{ isAdmin: boole
     encrypted
   });
   const signature = await signRequestHmac(macKey, "POST", path, timestamp, nonce, rawBody);
+  sharedBytes.fill(0);
 
   const loginRes = await fetch(path, {
     method: "POST",
     credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
+      "X-HS-Requested-With": CUSTOM_SECURITY_HEADER,
       "X-HS-Timestamp": timestamp,
       "X-HS-Nonce": nonce,
       "X-HS-Signature": signature
@@ -206,7 +220,7 @@ export async function loginWithAdminCode(code: string): Promise<{ isAdmin: boole
   };
   if (!loginRes.ok || !result.isAdmin || !result.channelSecretB64) {
     activeChannelSecretBytes = null;
-    return { isAdmin: false, error: result.error || "Invalid cryptographic admin code." };
+    return { isAdmin: false, error: result.error || "Invalid or expired cryptographic admin code." };
   }
 
   activeChannelSecretBytes = base64ToBytes(result.channelSecretB64);
@@ -214,10 +228,16 @@ export async function loginWithAdminCode(code: string): Promise<{ isAdmin: boole
 }
 
 export async function logoutAdminSession(): Promise<void> {
-  activeChannelSecretBytes = null;
+  if (activeChannelSecretBytes) {
+    activeChannelSecretBytes.fill(0);
+    activeChannelSecretBytes = null;
+  }
   await fetch("/api/admin/logout", {
     method: "POST",
-    credentials: "same-origin"
+    credentials: "same-origin",
+    headers: {
+      "X-HS-Requested-With": CUSTOM_SECURITY_HEADER
+    }
   }).catch(() => {});
 }
 
@@ -236,7 +256,7 @@ export async function sendEncryptedAdminMutation(
   if (!activeChannelSecretBytes) {
     const sess = await checkAdminSession();
     if (!sess.isAdmin || !activeChannelSecretBytes) {
-      throw new Error("Admin session expired. Sign in again with your 16-char code.");
+      throw new Error("Admin session expired. Sign in again with a new 16-char code.");
     }
   }
 
@@ -245,7 +265,7 @@ export async function sendEncryptedAdminMutation(
   const path = "/api/admin/mutate";
 
   // Per-request ephemeral AES-256-GCM + HMAC-SHA256 keys derived via HKDF-SHA256
-  const { encKey, macKey } = await deriveChannelKeys(activeChannelSecretBytes, nonce, "hs:mutate:v1");
+  const { encKey, macKey } = await deriveChannelKeys(activeChannelSecretBytes, nonce, "hs:mutate:v2");
   const aad = `POST:${path}:${timestamp}:${nonce}`;
   const encrypted = await encryptAes256Gcm(JSON.stringify({ action, payload }), encKey, aad);
   const rawBody = JSON.stringify({ encrypted });
@@ -256,6 +276,7 @@ export async function sendEncryptedAdminMutation(
     credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
+      "X-HS-Requested-With": CUSTOM_SECURITY_HEADER,
       "X-HS-Timestamp": timestamp,
       "X-HS-Nonce": nonce,
       "X-HS-Signature": signature
@@ -264,6 +285,10 @@ export async function sendEncryptedAdminMutation(
   });
 
   if (!res.ok) {
+    if (res.status === 401 && activeChannelSecretBytes) {
+      activeChannelSecretBytes.fill(0);
+      activeChannelSecretBytes = null;
+    }
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(err.error || `Secure request rejected (${res.status}).`);
   }

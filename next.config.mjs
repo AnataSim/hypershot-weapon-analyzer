@@ -1,9 +1,16 @@
 /** @type {import('next').NextConfig} */
-const isDevProxy = process.env.NEXT_DEV_PROXY === "1";
+const useRustProxy = process.env.USE_RUST_SERVER_PROXY === "1";
 
 const nextConfig = {
   images: { unoptimized: true },
-  ...(isDevProxy
+  serverExternalPackages: ["tesseract.js", "sharp"],
+  outputFileTracingIncludes: {
+    "/api/analyze-image": [
+      "./node_modules/tesseract.js/**/*",
+      "./node_modules/tesseract.js-core/**/*"
+    ]
+  },
+  ...(useRustProxy
     ? {
         async rewrites() {
           return [

@@ -4,16 +4,17 @@ rules_version = '2';
 // Assumed Data Model — Hypershot Weapon Analyzer
 // ===============================================================
 //
-// This security rules file assumes the following public catalog and
-// calibration data structures (no PII is stored in any collection):
+// This security rules file assumes the following public catalog,
+// calibration, and private server-only security state structures
+// (no user PII is stored in public collections):
 //
 // Collection: weapons
-// Document ID: {weaponId} (matches document field `id`)
-// Access: Public read-only; admin-only create, update, delete.
+// Document ID: {weaponId} (matches document field `id`, ^[A-Za-z0-9_-]{1,128}$)
+// Access: Public read-only; server-admin-only create, update, delete.
 // Fields:
-//   - id: string (required, immutable, == weaponId, 1..128 chars)
+//   - id: string (required, immutable, == weaponId, 1..128 chars, safe ID charset)
 //   - name: string (required, 1..140 chars)
-//   - imageUrl: string | null (optional, <= 2048 chars, http/https/relative path or empty)
+//   - imageUrl: string | null (optional, <= 2048 chars, https:// or safe root-relative / path, or empty)
 //   - loadout: string (required, 'Primary' | 'Secondary')
 //   - subloadout: string (required, 1..40 chars)
 //   - fireMode: string | null (optional, 'Auto' | 'Semi' | 'Burst')
@@ -23,7 +24,7 @@ rules_version = '2';
 //   - event: string | null (optional, <= 140 chars)
 //   - pageId: string | null (optional, <= 128 chars)
 //   - limited: bool (required)
-//   - stats: map (required, <= 16 keys)
+//   - stats: map (required, <= 16 keys, allowed stat keys with numeric values 0..1000000 or null)
 //   - spread: number (0..100) | list (<= 20 items) | null (optional)
 //   - p2wTier: string | null (optional, <= 60 chars)
 //   - similarity: string | null (optional, <= 240 chars)
@@ -31,7 +32,7 @@ rules_version = '2';
 //   - reviewerTier: string | null (optional, <= 20 chars)
 //   - reviewerPerfection: number (0..100) | null (optional)
 //   - manualTier: string | null (optional, <= 20 chars)
-//   - falloff: map (<= 12 keys) | null (optional)
+//   - falloff: map (<= 12 keys, bounded fields) | null (optional)
 //   - buffCount: int (0..10000) | null (optional)
 //   - nerfCount: int (0..10000) | null (optional)
 //   - lastBalanceType: string | null (optional, 'buff' | 'nerf')
@@ -39,30 +40,34 @@ rules_version = '2';
 //   - updatedAt: timestamp | int (>= 0) | string (<= 64 chars) | null (optional)
 //
 // Collection: templatePages
-// Document ID: {pageId} (matches document field `id`)
-// Access: Public read-only; admin-only create, update, delete.
+// Document ID: {pageId} (matches document field `id`, ^[A-Za-z0-9_-]{1,128}$)
+// Access: Public read-only; server-admin-only create, update, delete.
 // Fields:
-//   - id: string (required, immutable, == pageId, 1..128 chars)
+//   - id: string (required, immutable, == pageId, 1..128 chars, safe ID charset)
 //   - name: string (required, 1..120 chars)
 //   - mode: string (required, 'Event' | 'Battlepass' | 'Bundle')
 //   - themePreset: string (required, 1..40 chars)
 //   - subtitle: string | null (optional, <= 300 chars)
 //   - worthNote: string | null (optional, <= 1000 chars)
 //   - builtIn: bool | null (optional)
-//   - bannerImage: string | null (optional, <= 750000 chars, http/https/relative/data:image/ or empty)
+//   - bannerImage: string | null (optional, <= 750000 chars, https://, safe root-relative /, raster base64 data URI, or empty)
 //   - updatedAt: timestamp | int (>= 0) | string (<= 64 chars) | null (optional)
 //
 // Collection: appConfig
 // Document ID: 'calibration' (only valid writable configId)
-// Access: Public read-only; admin-only create, update, delete for configId == 'calibration'.
+// Access: Public read-only; server-admin-only create, update, delete for configId == 'calibration'.
 // Fields:
 //   - thresholds: map (required, <= 64 keys)
 //   - weights: map (required, <= 64 keys)
-//   - tierColors: map (required, <= 32 keys)
+//   - tierColors: map (required, <= 32 keys, sanitized hex/gradient CSS strings <= 180 chars)
 //   - halfDirection: string (required, 'smaller_better' | 'larger_better')
 //   - conflicts: map (<= 64 keys) | null (optional)
 //   - thresholdVersion: int (1..10000) | null (optional)
 //   - updatedAt: timestamp | int (>= 0) | string (<= 64 chars) | null (optional)
+//
+// Collection: _adminSecurity (and nested buckets/subcollections)
+// Document ID: {docId} (e.g. 'activeSession', 'consumedCodes', 'replays', 'lockouts')
+// Access: Strictly server-admin-only read and write (zero public or other authenticated user access).
 //
 // ===============================================================
 
@@ -77,13 +82,11 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Trusted admin verified via dedicated server-only UID or verified bootstrap email claim
-    function isAdmin() {
-      return isAuthenticated() && (
-        request.auth.uid == '0cM1EXbOMlgzgRBbqd8RaAZzZBg1' ||
-        (request.auth.token.email == 'rioagustiawan10188@gmail.com' &&
-         request.auth.token.email_verified == true)
-      );
+    // Strictly restricted to the dedicated server-only Firebase service account UID.
+    // Prevents any client-side Firebase Auth token from bypassing the /api/admin/mutate
+    // AES-256-GCM + HMAC-SHA256 gateway.
+    function isServerAdmin() {
+      return isAuthenticated() && request.auth.uid == '0cM1EXbOMlgzgRBbqd8RaAZzZBg1';
     }
 
     function hasRequiredFields(fields) {
@@ -96,6 +99,13 @@ service cloud.firestore {
 
     function areImmutableFieldsUnchanged(fields) {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidDocId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[A-Za-z0-9_-]{1,128}$');
     }
 
     function validStringLength(data, field, minLen, maxLen) {
@@ -138,23 +148,86 @@ service cloud.firestore {
         (data[field] is string && data[field].size() <= 64);
     }
 
+    // Allows empty string '', HTTPS URLs (https://...), or safe root-relative paths (/...).
+    // Rejects http://, protocol-relative //, path traversal .., and HTML/CSS breakout characters.
     function isValidImageUrl(val) {
       return val is string &&
         val.size() <= 2048 &&
+        !val.matches('.*[\'"()<>\\\\`\\r\\n\\t].*') &&
         (val == '' ||
-          (val.size() >= 8 && val[0:8] == 'https://') ||
-          (val.size() >= 7 && val[0:7] == 'http://') ||
-          (val.size() >= 1 && val[0:1] == '/'));
+          (val.size() >= 9 && val[0:8] == 'https://') ||
+          (val.size() >= 2 && val[0:1] == '/' && val[1:2] != '/' && !val.matches('.*\\.\\..*')));
     }
 
+    // Allows empty string '', HTTPS URLs, safe root-relative paths, or raster-only base64 data URIs
+    // (png, jpeg, jpg, webp) up to 750,000 chars with strict base64 body validation.
+    // Explicitly disallows http://, protocol-relative //, and data:image/svg+xml XSS vectors.
     function isValidBannerImage(val) {
-      return val is string &&
-        val.size() <= 750000 &&
-        (val == '' ||
-          (val.size() >= 8 && val[0:8] == 'https://') ||
-          (val.size() >= 7 && val[0:7] == 'http://') ||
-          (val.size() >= 1 && val[0:1] == '/') ||
-          (val.size() >= 11 && val[0:11] == 'data:image/'));
+      return isValidImageUrl(val) ||
+        (val is string &&
+          val.size() <= 750000 &&
+          ((val.size() >= 23 && val[0:22] == 'data:image/png;base64,') ||
+           (val.size() >= 24 && val[0:23] == 'data:image/jpeg;base64,') ||
+           (val.size() >= 23 && val[0:22] == 'data:image/jpg;base64,') ||
+           (val.size() >= 24 && val[0:23] == 'data:image/webp;base64,')) &&
+          val.matches('^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/]+={0,2}$'));
+    }
+
+    function isValidStatValue(statsMap, key) {
+      return !(key in statsMap) ||
+        statsMap[key] == null ||
+        (statsMap[key] is number && statsMap[key] >= 0 && statsMap[key] <= 1000000);
+    }
+
+    function isValidStatsMap(statsMap) {
+      return statsMap is map &&
+        statsMap.keys().size() <= 16 &&
+        statsMap.keys().hasOnly(['dps', 'body', 'hs', 'rps', 'ammo', 'spread', 'half']) &&
+        isValidStatValue(statsMap, 'dps') &&
+        isValidStatValue(statsMap, 'body') &&
+        isValidStatValue(statsMap, 'hs') &&
+        isValidStatValue(statsMap, 'rps') &&
+        isValidStatValue(statsMap, 'ammo') &&
+        isValidStatValue(statsMap, 'spread') &&
+        isValidStatValue(statsMap, 'half');
+    }
+
+    function isValidFalloffMap(falloff) {
+      return falloff is map &&
+        falloff.keys().size() <= 12 &&
+        falloff.keys().hasOnly(['enabled', 'startStuds', 'endStuds', 'minDamagePct', 'note', 'afterStats']) &&
+        isValidOptionalBool(falloff, 'enabled') &&
+        (!('startStuds' in falloff) || falloff.startStuds == null || (falloff.startStuds is number && falloff.startStuds >= 0 && falloff.startStuds <= 100000)) &&
+        (!('endStuds' in falloff) || falloff.endStuds == null || (falloff.endStuds is number && falloff.endStuds >= 0 && falloff.endStuds <= 100000)) &&
+        (!('minDamagePct' in falloff) || falloff.minDamagePct == null || (falloff.minDamagePct is number && falloff.minDamagePct >= 0 && falloff.minDamagePct <= 100)) &&
+        isValidOptionalString(falloff, 'note', 0, 500) &&
+        (!('afterStats' in falloff) || falloff.afterStats == null || isValidStatsMap(falloff.afterStats));
+    }
+
+    function isValidTierColorEntry(colorsMap, tierKey) {
+      return !(tierKey in colorsMap) ||
+        (colorsMap[tierKey] is string &&
+          colorsMap[tierKey].size() >= 4 &&
+          colorsMap[tierKey].size() <= 180 &&
+          (colorsMap[tierKey].matches('^#[0-9a-fA-F]{3,8}$') ||
+           colorsMap[tierKey].matches('^linear-gradient\\(\\s*\\d+deg(\\s*,\\s*#[0-9a-fA-F]{3,8}\\s*(\\d+%?)?)+\\s*\\)$')));
+    }
+
+    function isValidTierColorsMap(colorsMap) {
+      return colorsMap is map &&
+        colorsMap.keys().size() <= 32 &&
+        colorsMap.keys().hasOnly(['F', 'E', 'D', 'C', 'B', 'A', 'S', 'SS', 'SS+', 'WTF', 'WTF+']) &&
+        isValidTierColorEntry(colorsMap, 'F') &&
+        isValidTierColorEntry(colorsMap, 'E') &&
+        isValidTierColorEntry(colorsMap, 'D') &&
+        isValidTierColorEntry(colorsMap, 'C') &&
+        isValidTierColorEntry(colorsMap, 'B') &&
+        isValidTierColorEntry(colorsMap, 'A') &&
+        isValidTierColorEntry(colorsMap, 'S') &&
+        isValidTierColorEntry(colorsMap, 'SS') &&
+        isValidTierColorEntry(colorsMap, 'SS+') &&
+        isValidTierColorEntry(colorsMap, 'WTF') &&
+        isValidTierColorEntry(colorsMap, 'WTF+');
     }
 
     // ===============================================================
@@ -175,14 +248,13 @@ service cloud.firestore {
       return hasOnlyAllowedFields(allowedKeys) &&
         hasRequiredFields(requiredKeys) &&
         // Required fields
-        validStringLength(data, 'id', 1, 128) &&
+        isValidDocId(data.id) &&
         data.id == weaponId &&
         validStringLength(data, 'name', 1, 140) &&
         data.loadout in ['Primary', 'Secondary'] &&
         validStringLength(data, 'subloadout', 1, 40) &&
         data.limited is bool &&
-        data.stats is map &&
-        data.stats.keys().size() <= 16 &&
+        isValidStatsMap(data.stats) &&
         // Optional media & metadata fields
         (!('imageUrl' in data) || data.imageUrl == null || isValidImageUrl(data.imageUrl)) &&
         isValidOptionalEnum(data, 'fireMode', ['Auto', 'Semi', 'Burst']) &&
@@ -203,9 +275,7 @@ service cloud.firestore {
           data.reviewerPerfection == null ||
           (data.reviewerPerfection is number && data.reviewerPerfection >= 0 && data.reviewerPerfection <= 100)) &&
         isValidOptionalString(data, 'manualTier', 0, 20) &&
-        (!('falloff' in data) ||
-          data.falloff == null ||
-          (data.falloff is map && data.falloff.keys().size() <= 12)) &&
+        (!('falloff' in data) || data.falloff == null || isValidFalloffMap(data.falloff)) &&
         // Optional balance tracking fields
         isValidOptionalNonNegInt(data, 'buffCount', 10000) &&
         isValidOptionalNonNegInt(data, 'nerfCount', 10000) &&
@@ -226,7 +296,7 @@ service cloud.firestore {
 
       return hasOnlyAllowedFields(allowedKeys) &&
         hasRequiredFields(requiredKeys) &&
-        validStringLength(data, 'id', 1, 128) &&
+        isValidDocId(data.id) &&
         data.id == pageId &&
         validStringLength(data, 'name', 1, 120) &&
         data.mode in ['Event', 'Battlepass', 'Bundle'] &&
@@ -252,8 +322,7 @@ service cloud.firestore {
         data.thresholds.keys().size() <= 64 &&
         data.weights is map &&
         data.weights.keys().size() <= 64 &&
-        data.tierColors is map &&
-        data.tierColors.keys().size() <= 32 &&
+        isValidTierColorsMap(data.tierColors) &&
         data.halfDirection in ['smaller_better', 'larger_better'] &&
         (!('conflicts' in data) ||
           data.conflicts == null ||
@@ -268,36 +337,50 @@ service cloud.firestore {
     // Collection Rules
     // ===============================================================
 
-    // Public weapon catalog: read-only for visitors, admin-only writes
+    // Public weapon catalog: read-only for visitors, server-admin-only writes
     match /weapons/{weaponId} {
       allow read: if true;
-      allow create: if isAdmin() && isValidWeapon(weaponId);
-      allow update: if isAdmin() &&
+      allow create: if isServerAdmin() && isValidWeapon(weaponId);
+      allow update: if isServerAdmin() &&
         areImmutableFieldsUnchanged(['id']) &&
         isValidWeapon(weaponId);
-      allow delete: if isAdmin();
+      allow delete: if isServerAdmin();
     }
 
-    // Public event/battlepass/bundle template pages: read-only for visitors, admin-only writes
+    // Public event/battlepass/bundle template pages: read-only for visitors, server-admin-only writes
     match /templatePages/{pageId} {
       allow read: if true;
-      allow create: if isAdmin() && isValidTemplatePage(pageId);
-      allow update: if isAdmin() &&
+      allow create: if isServerAdmin() && isValidTemplatePage(pageId);
+      allow update: if isServerAdmin() &&
         areImmutableFieldsUnchanged(['id']) &&
         isValidTemplatePage(pageId);
-      allow delete: if isAdmin();
+      allow delete: if isServerAdmin();
     }
 
-    // Public calibration settings: read-only for visitors, admin-only writes restricted to 'calibration'
+    // Public calibration settings: read-only for visitors, server-admin-only writes restricted to 'calibration'
     match /appConfig/{configId} {
       allow read: if true;
-      allow create: if isAdmin() &&
+      allow create: if isServerAdmin() &&
         configId == 'calibration' &&
         isValidCalibrationConfig();
-      allow update: if isAdmin() &&
+      allow update: if isServerAdmin() &&
         configId == 'calibration' &&
         isValidCalibrationConfig();
-      allow delete: if isAdmin() && configId == 'calibration';
+      allow delete: if isServerAdmin() && configId == 'calibration';
+    }
+
+    // Private server-only security state (sessions, consumed codes, replay nonces, lockouts).
+    // Visitors and all other authenticated users have zero read and zero write access.
+    match /_adminSecurity/{docId} {
+      allow read, write: if isServerAdmin();
+    }
+
+    match /_adminSecurity/{bucket}/{entryId} {
+      allow read, write: if isServerAdmin();
+    }
+
+    match /_adminSecurity/{bucket}/{subcol}/{entryId} {
+      allow read, write: if isServerAdmin();
     }
 
     // Default deny for all other paths and subcollections

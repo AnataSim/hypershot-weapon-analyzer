@@ -1,6 +1,10 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import { sanitizeImageUrl } from "@/lib/safeUrl";
+
+const ALLOWED_BANNER_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
+const MAX_RAW_BANNER_BYTES = 10 * 1024 * 1024;
 
 export type TemplateMode = "Event" | "Battlepass" | "Bundle";
 export type TemplateTheme = "glacier" | "obsidian" | "crimson" | "cyber" | "emerald" | "solar";
@@ -117,13 +121,14 @@ export function TemplateModal({ open, editingPage, onClose, onSave }: TemplateMo
       const items = e.clipboardData?.items;
       if (!items) return;
       for (const item of Array.from(items)) {
-        if (item.type.startsWith("image/")) {
+        if (ALLOWED_BANNER_MIMES.has(item.type.toLowerCase())) {
           const blob = item.getAsFile();
-          if (blob) {
+          if (blob && blob.size <= MAX_RAW_BANNER_BYTES) {
             e.preventDefault();
             try {
               const dataUrl = await compressBannerImage(new File([blob], "banner.png", { type: item.type }));
-              setBannerImage(dataUrl);
+              const safe = sanitizeImageUrl(dataUrl, true);
+              if (safe) setBannerImage(safe);
             } catch {
               setErrorMsg("Failed to process banner image from clipboard.");
             }
@@ -146,9 +151,24 @@ export function TemplateModal({ open, editingPage, onClose, onSave }: TemplateMo
     const file = e.target.files?.[0];
     if (!file) return;
     setErrorMsg("");
+    if (!ALLOWED_BANNER_MIMES.has(file.type.toLowerCase())) {
+      setErrorMsg("Only PNG, JPEG, or WebP banner images are allowed.");
+      e.target.value = "";
+      return;
+    }
+    if (file.size > MAX_RAW_BANNER_BYTES) {
+      setErrorMsg("Banner image must be 10 MB or smaller.");
+      e.target.value = "";
+      return;
+    }
     try {
       const dataUrl = await compressBannerImage(file);
-      setBannerImage(dataUrl);
+      const safe = sanitizeImageUrl(dataUrl, true);
+      if (!safe) {
+        setErrorMsg("Banner image could not be validated.");
+        return;
+      }
+      setBannerImage(safe);
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to load banner image.");
     }
@@ -291,12 +311,15 @@ export function TemplateModal({ open, editingPage, onClose, onSave }: TemplateMo
             </div>
           )}
 
+          {(() => {
+            const safePreviewBanner = sanitizeImageUrl(bannerImage, true);
+            return (
           <div>
             <div className="muted" style={{ marginBottom: 8 }}>Banner preview</div>
             <div
-              className={`christmas-banner ${!bannerImage ? `banner-preset-${themePreset}` : ""}`}
+              className={`christmas-banner ${!safePreviewBanner ? `banner-preset-${themePreset}` : ""}`}
               style={{
-                ...(bannerImage ? { backgroundImage: `url('${bannerImage}')` } : {}),
+                ...(safePreviewBanner ? { backgroundImage: `url("${safePreviewBanner}")` } : {}),
                 marginBottom: 0,
                 cursor: "default"
               }}
@@ -312,6 +335,8 @@ export function TemplateModal({ open, editingPage, onClose, onSave }: TemplateMo
               </div>
             </div>
           </div>
+            );
+          })()}
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="ghost" onClick={onClose}>Cancel</button>

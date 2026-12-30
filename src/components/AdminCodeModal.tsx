@@ -112,9 +112,9 @@ export function AdminCodeModal({ open, onClose, onSuccess }: AdminCodeModalProps
           </div>
 
           <div className="admin-sec-badge">
-            <span>ECDH P-256 + AES-256-GCM + HMAC-SHA256</span>
+            <span>One-Time Code · ECDH P-256 + AES-256-GCM + HMAC-SHA256</span>
             <p className="muted" style={{ margin: 0, fontSize: "0.75rem" }}>
-              Your code is encrypted with AES-256-GCM and signed with HMAC-SHA256 before leaving the browser. Once verified, Admin stays active as your default mode via an HttpOnly session cookie.
+              Each 16-character code is single-use and expires immediately once redeemed. Your unlocked Admin session persists by default via an encrypted HttpOnly cookie until you sign out.
             </p>
           </div>
 

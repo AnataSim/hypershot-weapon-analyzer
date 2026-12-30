@@ -43,6 +43,7 @@ import {
   saveCalibrationToCloud
 } from "@/lib/firebase";
 import { checkAdminSession, logoutAdminSession } from "@/lib/clientCrypto";
+import { safeJsonParse, sanitizeImageUrl, sanitizeTierColor } from "@/lib/safeUrl";
 
 type TabType = "dashboard" | "stat-rank" | "detail" | "compare" | "tierlist" | "settings";
 type SortByType = "score" | "ttk" | "dps" | "spread" | "name";
@@ -246,10 +247,14 @@ export default function HomePage() {
     const unsubCal = subscribeCalibration(
       (cfg) => {
         if (!cfg) return;
+        const safeColors: Record<string, string> = {};
+        for (const [tk, defC] of Object.entries(DEFAULT_TIER_COLORS)) {
+          safeColors[tk] = sanitizeTierColor(cfg.tierColors?.[tk], defC);
+        }
         setSettings((prev) => ({
           thresholds: { ...structuredClone(DEFAULT_THRESHOLDS), ...(cfg.thresholds || {}) },
           weights: { ...structuredClone(DEFAULT_WEIGHTS), ...(cfg.weights || {}) },
-          tierColors: { ...DEFAULT_TIER_COLORS, ...(cfg.tierColors || {}) },
+          tierColors: safeColors,
           halfDirection: cfg.halfDirection || prev.halfDirection
         }));
         if (cfg.conflicts) setConflicts(cfg.conflicts);
@@ -316,31 +321,46 @@ export default function HomePage() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw);
-        if ((parsed.weaponsResetVersion || 0) < WEAPONS_RESET_VERSION) {
+        const parsed = safeJsonParse<Record<string, unknown>>(raw);
+        if (Number(parsed.weaponsResetVersion || 0) < WEAPONS_RESET_VERSION) {
           setWeapons([]);
         } else if (Array.isArray(parsed.weapons)) {
-          setWeapons(parsed.weapons);
+          setWeapons(sanitizeImportedWeapons(parsed.weapons));
         }
-        if (parsed.settings) {
-          const mergedThresholds = { ...structuredClone(DEFAULT_THRESHOLDS), ...(parsed.settings.thresholds || {}) };
-          if ((parsed.thresholdVersion || 1) < THRESHOLD_VERSION) {
+        if (parsed.settings && typeof parsed.settings === "object") {
+          const ps = parsed.settings as Record<string, unknown>;
+          const mergedThresholds = {
+            ...structuredClone(DEFAULT_THRESHOLDS),
+            ...((ps.thresholds as Record<string, Record<string, number[]>>) || {})
+          };
+          if (Number(parsed.thresholdVersion || 1) < THRESHOLD_VERSION) {
             for (const k of Object.keys(DEFAULT_THRESHOLDS)) {
               mergedThresholds[k] = structuredClone((DEFAULT_THRESHOLDS as Record<string, Record<string, number[]>>)[k]);
             }
           }
+          const safeColors: Record<string, string> = {};
+          const rawColors = (ps.tierColors as Record<string, unknown>) || {};
+          for (const [tk, defC] of Object.entries(DEFAULT_TIER_COLORS)) {
+            safeColors[tk] = sanitizeTierColor(rawColors[tk], defC);
+          }
           setSettings({
             thresholds: mergedThresholds,
-            weights: { ...structuredClone(DEFAULT_WEIGHTS), ...(parsed.settings.weights || {}) },
-            tierColors: { ...DEFAULT_TIER_COLORS, ...(parsed.settings.tierColors || {}) },
-            halfDirection: parsed.settings.halfDirection || "smaller_better"
+            weights: {
+              ...structuredClone(DEFAULT_WEIGHTS),
+              ...((ps.weights as Record<string, Record<string, number>>) || {})
+            },
+            tierColors: safeColors,
+            halfDirection: ps.halfDirection === "larger_better" ? "larger_better" : "smaller_better"
           });
         }
         if (Array.isArray(parsed.templatePages) && parsed.templatePages.length > 0) {
-          const hasBuiltIn = parsed.templatePages.some((p: TemplatePage) => p.id === "christmas-event");
-          setTemplatePages(hasBuiltIn ? parsed.templatePages : [...structuredClone(DEFAULT_TEMPLATE_PAGES), ...parsed.templatePages]);
+          const pages = parsed.templatePages as TemplatePage[];
+          const hasBuiltIn = pages.some((p) => p.id === "christmas-event");
+          setTemplatePages(hasBuiltIn ? pages : [...structuredClone(DEFAULT_TEMPLATE_PAGES), ...pages]);
         }
-        if (parsed.conflicts) setConflicts(parsed.conflicts);
+        if (parsed.conflicts && typeof parsed.conflicts === "object") {
+          setConflicts(parsed.conflicts as Record<string, Record<string, boolean>>);
+        }
       }
     } catch (err) {
       console.warn("Gagal memuat localStorage:", err);
@@ -479,22 +499,86 @@ export default function HomePage() {
   const sanitizeImportedWeapons = (rawList: unknown[]): WeaponData[] => {
     const now = Date.now();
     return rawList
-      .filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && typeof (item as Record<string, unknown>).name === "string")
+      .slice(0, 500)
+      .filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item) && typeof (item as Record<string, unknown>).name === "string")
       .map((item, idx) => {
         const lo: "Primary" | "Secondary" = item.loadout === "Secondary" ? "Secondary" : "Primary";
         const allowedSubs = (SUB_LOADOUTS as Record<string, string[]>)[lo] || ["Rifle"];
         const sub = typeof item.subloadout === "string" && allowedSubs.includes(item.subloadout) ? item.subloadout : allowedSubs[0];
-        const fm = item.fireMode === "Semi" || item.fireMode === "Burst" || item.fireMode === "Auto" ? item.fireMode : "Auto";
+        const fm: "Auto" | "Semi" | "Burst" =
+          item.fireMode === "Semi" || item.fireMode === "Burst" || item.fireMode === "Auto" ? item.fireMode : "Auto";
+        const rawId = typeof item.id === "string" ? item.id.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 120) : "";
+        const safeImg = sanitizeImageUrl(item.imageUrl, false);
+
+        const rawStats = item.stats && typeof item.stats === "object" && !Array.isArray(item.stats)
+          ? (item.stats as Record<string, unknown>)
+          : {};
+        const cleanStats: Record<string, number | null> = {};
+        for (const sk of ["dps", "body", "hs", "rps", "ammo", "half"]) {
+          const sv = rawStats[sk];
+          if (sv === null || sv === undefined || sv === "") {
+            cleanStats[sk] = null;
+          } else {
+            const num = Number(sv);
+            cleanStats[sk] = Number.isFinite(num) && num >= 0 && num <= 1_000_000 ? num : null;
+          }
+        }
+
+        let cleanSpread: number[] | number | null = null;
+        if (typeof item.spread === "number" && Number.isFinite(item.spread) && item.spread >= 0 && item.spread <= 8) {
+          cleanSpread = item.spread;
+        } else if (Array.isArray(item.spread) && item.spread.length === 10) {
+          const nums = item.spread.map((n) => Number(n));
+          if (nums.every((n) => Number.isFinite(n) && n >= 0 && n <= 8)) {
+            cleanSpread = nums;
+          }
+        }
+
+        const validArchetypes = MISC_ARCHETYPES[lo].map((a) => a.id);
+        const miscSub =
+          sub === "Misc" && typeof item.miscSubtype === "string" && validArchetypes.includes(item.miscSubtype)
+            ? item.miscSubtype
+            : undefined;
+        const rar =
+          typeof item.rarity === "string" && (RARITIES as readonly string[]).includes(item.rarity)
+            ? item.rarity
+            : undefined;
+
         return {
-          ...(item as unknown as WeaponData),
-          id: typeof item.id === "string" && item.id ? item.id : `w-imp-${now}-${idx}`,
-          name: String(item.name).trim(),
+          id: rawId || `w-imp-${now}-${idx}`,
+          name: String(item.name).trim().slice(0, 140),
+          imageUrl: safeImg,
           loadout: lo,
           subloadout: sub,
           fireMode: fm,
+          miscSubtype: miscSub,
+          rarity: rar,
+          obtainable: typeof item.obtainable === "string" ? item.obtainable.trim().slice(0, 160) || undefined : undefined,
+          event: typeof item.event === "string" ? item.event.trim().slice(0, 140) : "",
+          pageId: typeof item.pageId === "string" ? item.pageId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 120) || undefined : undefined,
           limited: Boolean(item.limited),
-          stats: item.stats && typeof item.stats === "object" ? (item.stats as Record<string, number | null>) : {},
-          spread: Array.isArray(item.spread) || typeof item.spread === "number" ? (item.spread as number[] | number) : null
+          stats: cleanStats,
+          spread: cleanSpread,
+          p2wTier: typeof item.p2wTier === "string" ? item.p2wTier.trim().slice(0, 60) : "",
+          similarity: typeof item.similarity === "string" ? item.similarity.trim().slice(0, 240) : "",
+          reason: typeof item.reason === "string" ? item.reason.trim().slice(0, 2000) : "",
+          reviewerTier: typeof item.reviewerTier === "string" ? item.reviewerTier.trim().slice(0, 20) : "",
+          reviewerPerfection:
+            typeof item.reviewerPerfection === "number" && Number.isFinite(item.reviewerPerfection)
+              ? Math.max(0, Math.min(100, item.reviewerPerfection))
+              : null,
+          manualTier: typeof item.manualTier === "string" ? item.manualTier.trim().slice(0, 20) : "",
+          falloff:
+            item.falloff && typeof item.falloff === "object" && !Array.isArray(item.falloff)
+              ? (item.falloff as WeaponData["falloff"])
+              : null,
+          buffCount: Math.max(0, Math.min(10000, Math.trunc(Number(item.buffCount) || 0))),
+          nerfCount: Math.max(0, Math.min(10000, Math.trunc(Number(item.nerfCount) || 0))),
+          lastBalanceType:
+            item.lastBalanceType === "buff" || item.lastBalanceType === "nerf" ? item.lastBalanceType : null,
+          balanceHistory: Array.isArray(item.balanceHistory)
+            ? (item.balanceHistory.slice(0, 100) as WeaponData["balanceHistory"])
+            : []
         };
       });
   };
@@ -656,10 +740,15 @@ export default function HomePage() {
     if (!isAdmin) return;
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      showToast("JSON file exceeds 2 MB safety limit.", "err");
+      e.target.value = "";
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const data = JSON.parse(String(reader.result));
+        const data = safeJsonParse<Record<string, unknown> | unknown[]>(String(reader.result));
         if (Array.isArray(data)) {
           const clean = sanitizeImportedWeapons(data);
           setWeapons(clean);
@@ -672,18 +761,37 @@ export default function HomePage() {
           saveWeaponsBatchToCloud(clean).catch(() => {});
           backfillWeaponImages(clean);
           if (Array.isArray(data.templatePages) && data.templatePages.length > 0) {
-            const hasBuiltIn = data.templatePages.some((p: TemplatePage) => p.id === "christmas-event");
-            const mergedPages = hasBuiltIn ? data.templatePages : [...structuredClone(DEFAULT_TEMPLATE_PAGES), ...data.templatePages];
+            const pages = (data.templatePages as TemplatePage[]).slice(0, 50).map((p, idx) => ({
+              ...p,
+              id: String(p.id || `tpl-${idx}`).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 120) || `tpl-${idx}`,
+              bannerImage: sanitizeImageUrl(p.bannerImage, true)
+            }));
+            const hasBuiltIn = pages.some((p) => p.id === "christmas-event");
+            const mergedPages = hasBuiltIn ? pages : [...structuredClone(DEFAULT_TEMPLATE_PAGES), ...pages];
             setTemplatePages(mergedPages);
             mergedPages.forEach((pg: TemplatePage) => saveTemplatePageToCloud(pg).catch(() => {}));
           }
           if (data.settings && typeof data.settings === "object") {
+            const ds = data.settings as Record<string, unknown>;
             setSettings((prev) => {
+              const safeColors: Record<string, string> = {};
+              const rawColors = (ds.tierColors as Record<string, unknown>) || {};
+              for (const [tk, defC] of Object.entries(DEFAULT_TIER_COLORS)) {
+                safeColors[tk] = sanitizeTierColor(rawColors[tk] ?? prev.tierColors[tk], defC);
+              }
               const nextSettings: SettingsState = {
-                thresholds: { ...structuredClone(DEFAULT_THRESHOLDS), ...(prev.thresholds || {}), ...(data.settings.thresholds || {}) },
-                weights: { ...structuredClone(DEFAULT_WEIGHTS), ...(prev.weights || {}), ...(data.settings.weights || {}) },
-                tierColors: { ...DEFAULT_TIER_COLORS, ...(prev.tierColors || {}), ...(data.settings.tierColors || {}) },
-                halfDirection: data.settings.halfDirection === "larger_better" ? "larger_better" : prev.halfDirection
+                thresholds: {
+                  ...structuredClone(DEFAULT_THRESHOLDS),
+                  ...(prev.thresholds || {}),
+                  ...((ds.thresholds as Record<string, Record<string, number[]>>) || {})
+                },
+                weights: {
+                  ...structuredClone(DEFAULT_WEIGHTS),
+                  ...(prev.weights || {}),
+                  ...((ds.weights as Record<string, Record<string, number>>) || {})
+                },
+                tierColors: safeColors,
+                halfDirection: ds.halfDirection === "larger_better" ? "larger_better" : prev.halfDirection
               };
               syncCalibrationToCloud(nextSettings);
               return nextSettings;
@@ -1740,6 +1848,7 @@ export default function HomePage() {
 
         {(() => {
           const bannerPage = activePage || templatePages[0];
+          const safeBannerBg = sanitizeImageUrl(bannerPage.bannerImage, true);
           const isInsideBannerPage = activePage !== null;
           const badgeCls =
             bannerPage.mode === "Battlepass"
@@ -1749,8 +1858,8 @@ export default function HomePage() {
                 : "mode-badge-event";
           return (
             <div
-              className={`christmas-banner ${isInsideBannerPage ? "active-event" : ""} ${!bannerPage.bannerImage ? `banner-preset-${bannerPage.themePreset}` : ""}`}
-              style={bannerPage.bannerImage ? { backgroundImage: `url('${bannerPage.bannerImage}')` } : undefined}
+              className={`christmas-banner ${isInsideBannerPage ? "active-event" : ""} ${!safeBannerBg ? `banner-preset-${bannerPage.themePreset}` : ""}`}
+              style={safeBannerBg ? { backgroundImage: `url("${safeBannerBg}")` } : undefined}
               role="button"
               tabIndex={0}
               onClick={() => setActivePageId((cur) => (cur === bannerPage.id ? null : bannerPage.id))}

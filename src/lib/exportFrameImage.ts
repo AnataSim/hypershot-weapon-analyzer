@@ -1,3 +1,5 @@
+import { sanitizeImageUrl } from "@/lib/safeUrl";
+
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -10,6 +12,9 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
+
 async function inlineExternalImages(root: HTMLElement): Promise<Array<() => void>> {
   const imgs = Array.from(root.querySelectorAll("img"));
   const restorers: Array<() => void> = [];
@@ -19,17 +24,23 @@ async function inlineExternalImages(root: HTMLElement): Promise<Array<() => void
       const origSrc = img.getAttribute("src") || "";
       if (!origSrc || origSrc.startsWith("data:")) return;
 
+      // Prevent client-side SSRF/probing to non-HTTPS or private/loopback URLs
+      const safeSrc = sanitizeImageUrl(origSrc, false);
+      if (!safeSrc) return;
+
       try {
-        const res = await fetch(origSrc, { mode: "cors", cache: "no-cache" });
+        const res = await fetch(safeSrc, { mode: "cors", cache: "no-cache", credentials: "omit" });
         if (!res.ok) return;
         const blob = await res.blob();
+        if (blob.size > MAX_INLINE_IMAGE_BYTES) return;
+        if (blob.type && !ALLOWED_IMAGE_MIMES.has(blob.type.toLowerCase())) return;
         const dataUrl = await blobToDataUrl(blob);
         img.setAttribute("src", dataUrl);
         restorers.push(() => {
-          img.setAttribute("src", origSrc);
+          img.setAttribute("src", safeSrc);
         });
       } catch {
-        // biarkan src asli jika gagal di-fetch
+        // Keep original validated src if CORS fetch fails
       }
     })
   );
@@ -72,8 +83,9 @@ export async function downloadElementAsPng(
       });
     }
 
+    const safeFilename = filename.replace(/[^A-Za-z0-9._-]/g, "-");
     const link = document.createElement("a");
-    link.download = filename;
+    link.download = safeFilename;
     link.href = dataUrl;
     document.body.appendChild(link);
     link.click();

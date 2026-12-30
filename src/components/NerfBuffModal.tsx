@@ -189,8 +189,22 @@ export function NerfBuffModal({
     try {
       const fd = new FormData();
       fd.append("image", imageFile);
-      const res = await fetch("/api/analyze-image", { method: "POST", body: fd });
-      const data = await res.json();
+      const res = await fetch("/api/analyze-image", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "X-HS-Requested-With": "Hypershot-WebCrypto"
+        },
+        body: fd
+      });
+      const rawText = await res.text();
+      let data: Record<string, any>;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        setErrorMsg(`OCR endpoint returned non-JSON response (HTTP ${res.status}).`);
+        return;
+      }
       if (!res.ok || data.error) {
         setErrorMsg(data.error || "Failed to read screenshot.");
         return;

@@ -1,6 +1,6 @@
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -8,11 +8,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
@@ -33,6 +33,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub project_root: PathBuf,
     pub catalog_cache: Arc<RwLock<Option<CachedCatalog>>>,
+    pub ocr_semaphore: Arc<Semaphore>,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +110,7 @@ pub fn build_state(project_root: PathBuf) -> AppState {
         http,
         project_root,
         catalog_cache: Arc::new(RwLock::new(None)),
+        ocr_semaphore: Arc::new(Semaphore::new(2)),
     }
 }
 
@@ -123,6 +125,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/weapon-image", get(handle_weapon_image))
         .route("/api/weapon-images/sync", post(handle_weapon_images_sync))
         .route("/api/engine/{op}", post(handle_engine_op))
+        .layer(DefaultBodyLimit::max(512 * 1024))
         .merge(ocr_route)
         .with_state(state);
 
@@ -136,9 +139,20 @@ pub fn build_router(state: AppState) -> Router {
         api.route("/", get(handle_dev_root))
     };
 
+    let allowed_origins = [
+        HeaderValue::from_static("http://localhost:3000"),
+        HeaderValue::from_static("http://localhost:8080"),
+        HeaderValue::from_static("http://127.0.0.1:3000"),
+        HeaderValue::from_static("http://127.0.0.1:8080"),
+    ];
+    let cors = CorsLayer::new()
+        .allow_origin(allowed_origins)
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([header::CONTENT_TYPE]);
+
     router
         .layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive())
+        .layer(cors)
 }
 
 async fn handle_dev_root() -> impl IntoResponse {
@@ -257,10 +271,11 @@ async fn handle_weapon_image(
     let raw_name = q.name.unwrap_or_default().trim().to_string();
     let force_fresh = q.refresh.as_deref() == Some("1");
 
-    if raw_name.chars().count() < 2 {
+    let char_len = raw_name.chars().count();
+    if char_len < 2 || char_len > 160 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Nama senjata terlalu pendek." })),
+            Json(json!({ "error": "Invalid weapon name length (2-160 characters)." })),
         )
             .into_response();
     }
@@ -284,6 +299,13 @@ async fn handle_weapon_images_sync(
     State(state): State<AppState>,
     Json(req): Json<SyncWeaponBatchReq>,
 ) -> Response {
+    if req.weapons.len() > 500 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Batch size exceeds maximum of 500 weapons." })),
+        )
+            .into_response();
+    }
     let catalog = match load_hsvalues_catalog(&state, req.refresh).await {
         Ok(c) => c,
         Err(msg) => {
@@ -328,36 +350,48 @@ async fn handle_weapon_images_sync(
         .into_response()
 }
 
-fn sanitize_image_ext(filename: Option<&str>) -> &'static str {
-    let ext = filename
-        .and_then(|f| Path::new(f).extension())
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("jpg") | Some("jpeg") => ".jpg",
-        Some("webp") => ".webp",
-        Some("bmp") => ".bmp",
-        _ => ".png",
+fn detect_valid_image_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 {
+        return None;
     }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(".png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(".jpg");
+    }
+    if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some(".webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some(".bmp");
+    }
+    None
 }
 
 async fn handle_analyze_image(State(state): State<AppState>, mut multipart: Multipart) -> Response {
+    let Ok(_permit) = state.ocr_semaphore.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "OCR worker busy. Try again in a moment." })),
+        )
+            .into_response();
+    };
+
     let mut image_bytes: Option<Vec<u8>> = None;
-    let mut image_filename: Option<String> = None;
 
     while let Ok(Some(field)) = multipart.next_field().await {
         if field.name() == Some("image") {
-            image_filename = field.file_name().map(|s| s.to_string());
             match field.bytes().await {
                 Ok(b) if !b.is_empty() => {
                     image_bytes = Some(b.to_vec());
                     break;
                 }
                 Ok(_) => {}
-                Err(e) => {
+                Err(_) => {
                     return (
                         StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("Gagal membaca file upload: {}", e) })),
+                        Json(json!({ "error": "Failed to read uploaded file." })),
                     )
                         .into_response();
                 }
@@ -368,12 +402,18 @@ async fn handle_analyze_image(State(state): State<AppState>, mut multipart: Mult
     let Some(bytes) = image_bytes else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "File gambar tidak ditemukan." })),
+            Json(json!({ "error": "Image file is required." })),
         )
             .into_response();
     };
 
-    let ext = sanitize_image_ext(image_filename.as_deref());
+    let Some(ext) = detect_valid_image_magic(&bytes) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Unsupported file format. Upload a valid PNG, JPEG, WebP, or BMP image." })),
+        )
+            .into_response();
+    };
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -426,7 +466,7 @@ async fn handle_analyze_image(State(state): State<AppState>, mut multipart: Mult
     if !stderr.is_empty() && stdout.is_empty() {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": stderr })),
+            Json(json!({ "error": "OCR engine failed to process screenshot." })),
         )
             .into_response();
     }
@@ -440,12 +480,9 @@ async fn handle_analyze_image(State(state): State<AppState>, mut multipart: Mult
 
     match serde_json::from_str::<Value>(json_line) {
         Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
-        Err(e) => (
+        Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "error": format!("Gagal memproses output OCR: {}", e),
-                "raw": stdout
-            })),
+            Json(json!({ "error": "Failed to parse OCR output." })),
         )
             .into_response(),
     }
