@@ -1,26 +1,28 @@
 /** @type {import('next').NextConfig} */
 const isDevProxy = process.env.NEXT_DEV_PROXY === "1";
-const isVercel = process.env.VERCEL === "1";
 
-const nextConfig = isDevProxy
-  ? {
-      images: { unoptimized: true },
-      async rewrites() {
-        return [
-          {
-            source: "/api/:path*",
-            destination: "http://127.0.0.1:8080/api/:path*"
-          }
-        ];
-      }
-    }
-  : isVercel
+const nextConfig = {
+  images: { unoptimized: true },
+  ...(isDevProxy
     ? {
-        images: { unoptimized: true }
+        async rewrites() {
+          return [
+            {
+              source: "/api/weapon-image",
+              destination: "http://127.0.0.1:8080/api/weapon-image"
+            },
+            {
+              source: "/api/weapon-images/sync",
+              destination: "http://127.0.0.1:8080/api/weapon-images/sync"
+            },
+            {
+              source: "/api/analyze-image",
+              destination: "http://127.0.0.1:8080/api/analyze-image"
+            }
+          ];
+        }
       }
-    : {
-        output: "export",
-        images: { unoptimized: true }
-      };
+    : {})
+};
 
 export default nextConfig;

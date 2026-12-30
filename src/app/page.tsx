@@ -26,15 +26,12 @@ import { TierBadge } from "@/components/TierBadge";
 import { SpreadChart, SpreadMetrics } from "@/components/SpreadChart";
 import { InputModal, WeaponData } from "@/components/InputModal";
 import { NerfBuffModal } from "@/components/NerfBuffModal";
+import { AdminCodeModal } from "@/components/AdminCodeModal";
 import { TemplateModal, TemplatePage, DEFAULT_TEMPLATE_PAGES } from "@/components/TemplateModal";
 import { WeaponRadarChart, CompareSpreadLineChart, StudFalloffCompareChart, ChartWeaponItem } from "@/components/TelemetryCharts";
 import { CompareLogoPicker, SingleWeaponLogoPicker } from "@/components/WeaponLogoPicker";
 import { downloadElementAsPng } from "@/lib/exportFrameImage";
 import {
-  isAdminUser,
-  signInWithGoogle,
-  signOutFirebase,
-  subscribeAuth,
   subscribeWeapons,
   saveWeaponToCloud,
   saveWeaponsBatchToCloud,
@@ -45,7 +42,7 @@ import {
   subscribeCalibration,
   saveCalibrationToCloud
 } from "@/lib/firebase";
-import type { User } from "firebase/auth";
+import { checkAdminSession, logoutAdminSession } from "@/lib/clientCrypto";
 
 type TabType = "dashboard" | "stat-rank" | "detail" | "compare" | "tierlist" | "settings";
 type SortByType = "score" | "ttk" | "dps" | "spread" | "name";
@@ -171,12 +168,11 @@ export default function HomePage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingWeapon, setEditingWeapon] = useState<WeaponData | null>(null);
   const [balanceWeapon, setBalanceWeapon] = useState<WeaponData | null>(null);
-  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [cloudReady, setCloudReady] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  const isAdmin = isAdminUser(authUser);
   const [copiedAll, setCopiedAll] = useState(false);
   const [downloadingFrame, setDownloadingFrame] = useState(false);
   const [hoveredTierCard, setHoveredTierCard] = useState<{
@@ -220,8 +216,9 @@ export default function HomePage() {
   }, [isAdmin, tab]);
 
   useEffect(() => {
-    const unsubAuth = subscribeAuth((user) => {
-      setAuthUser(user);
+    let alive = true;
+    checkAdminSession().then((res) => {
+      if (alive) setIsAdmin(res.isAdmin);
     });
 
     const unsubWeapons = subscribeWeapons(
@@ -263,7 +260,7 @@ export default function HomePage() {
     );
 
     return () => {
-      unsubAuth();
+      alive = false;
       unsubWeapons();
       unsubPages();
       unsubCal();
@@ -272,7 +269,7 @@ export default function HomePage() {
 
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
-      if (modalOpen || templateModalOpen || balanceWeapon) return;
+      if (modalOpen || templateModalOpen || balanceWeapon || adminModalOpen) return;
       const target = e.target as HTMLElement | null;
       const isTyping =
         target &&
@@ -295,7 +292,7 @@ export default function HomePage() {
     };
     window.addEventListener("keydown", onGlobalKey);
     return () => window.removeEventListener("keydown", onGlobalKey);
-  }, [modalOpen, templateModalOpen, balanceWeapon, isAdmin]);
+  }, [modalOpen, templateModalOpen, balanceWeapon, adminModalOpen, isAdmin]);
 
   useEffect(() => {
     const t1 = setTimeout(() => setSplashFading(true), 680);
@@ -721,31 +718,16 @@ export default function HomePage() {
     setBalanceWeapon(w);
   };
 
-  const handleAdminSignIn = async () => {
-    if (authBusy) return;
-    setAuthBusy(true);
-    try {
-      const user = await signInWithGoogle();
-      if (isAdminUser(user)) {
-        showToast(`Signed in as Admin (${user.email}).`, "ok");
-      } else {
-        showToast(`Signed in as ${user.email || "user"} (View-only mode).`, "info");
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.includes("popup-closed-by-user")) {
-        showToast(`Sign-in failed: ${msg}`, "err");
-      }
-    } finally {
-      setAuthBusy(false);
-    }
+  const handleAdminSignIn = () => {
+    setAdminModalOpen(true);
   };
 
   const handleAdminSignOut = async () => {
     if (authBusy) return;
     setAuthBusy(true);
     try {
-      await signOutFirebase();
+      await logoutAdminSession();
+      setIsAdmin(false);
       showToast("Signed out. Switched to Visitor view-only mode.", "info");
     } catch (err: unknown) {
       showToast(`Sign-out failed: ${err instanceof Error ? err.message : String(err)}`, "err");
@@ -1696,18 +1678,16 @@ export default function HomePage() {
                 <span className="muted" style={{ fontSize: "0.72rem" }}>Cloud synced</span>
               )}
             </div>
-            {authUser ? (
+            {isAdmin ? (
               <>
-                <div className="rail-account-email" title={authUser.email || ""}>
-                  {authUser.email || authUser.displayName || "Signed in"}
-                </div>
+                <div className="rail-account-email">AES-256-GCM + HMAC active</div>
                 <button type="button" className="ghost" style={{ width: "100%" }} onClick={handleAdminSignOut} disabled={authBusy}>
                   {authBusy ? "Signing out..." : "Sign Out"}
                 </button>
               </>
             ) : (
-              <button type="button" className="ghost" style={{ width: "100%" }} onClick={handleAdminSignIn} disabled={authBusy}>
-                {authBusy ? "Signing in..." : "Admin Sign In"}
+              <button type="button" className="ghost" style={{ width: "100%" }} onClick={handleAdminSignIn}>
+                Admin Sign In
               </button>
             )}
           </div>
@@ -4039,6 +4019,16 @@ export default function HomePage() {
           setEditingTemplatePage(null);
         }}
         onSave={handleSaveTemplatePage}
+      />
+
+      <AdminCodeModal
+        open={adminModalOpen}
+        onClose={() => setAdminModalOpen(false)}
+        onSuccess={() => {
+          setIsAdmin(true);
+          setAdminModalOpen(false);
+          showToast("Admin mode unlocked (default session active).", "ok");
+        }}
       />
     </div>
     </>

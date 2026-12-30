@@ -77,11 +77,13 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Trusted bootstrap admin verified via Firebase Auth token claims only
+    // Trusted admin verified via dedicated server-only UID or verified bootstrap email claim
     function isAdmin() {
-      return isAuthenticated() &&
-        request.auth.token.email == 'rioagustiawan10188@gmail.com' &&
-        request.auth.token.email_verified == true;
+      return isAuthenticated() && (
+        request.auth.uid == '0cM1EXbOMlgzgRBbqd8RaAZzZBg1' ||
+        (request.auth.token.email == 'rioagustiawan10188@gmail.com' &&
+         request.auth.token.email_verified == true)
+      );
     }
 
     function hasRequiredFields(fields) {

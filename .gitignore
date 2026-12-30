@@ -4,6 +4,7 @@ node_modules/
 out/
 .vercel
 .env*
+!.env.example
 
 # Rust build artifacts (keep public/hypershot_engine.wasm committed for Vercel)
 rust-engine/target/

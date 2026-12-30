@@ -1,28 +1,15 @@
 import { initializeApp, getApps, getApp, type FirebaseApp } from "firebase/app";
 import {
-  getAuth,
-  GoogleAuthProvider,
-  signInWithPopup,
-  signOut,
-  onAuthStateChanged,
-  type Auth,
-  type User
-} from "firebase/auth";
-import {
   getFirestore,
   collection,
   doc,
-  setDoc,
-  deleteDoc,
   onSnapshot,
-  writeBatch,
   type Firestore,
   type Unsubscribe
 } from "firebase/firestore";
 import type { WeaponData } from "@/components/InputModal";
 import type { TemplatePage } from "@/components/TemplateModal";
-
-export const ADMIN_EMAIL = "rioagustiawan10188@gmail.com";
+import { sendEncryptedAdminMutation } from "@/lib/clientCrypto";
 
 export const firebaseConfig = {
   projectId: "hypershot-weapon-analyzer",
@@ -34,7 +21,6 @@ export const firebaseConfig = {
 };
 
 let appInstance: FirebaseApp | null = null;
-let authInstance: Auth | null = null;
 let dbInstance: Firestore | null = null;
 
 export function getFirebaseApp(): FirebaseApp {
@@ -44,13 +30,6 @@ export function getFirebaseApp(): FirebaseApp {
   return appInstance;
 }
 
-export function getFirebaseAuth(): Auth {
-  if (!authInstance) {
-    authInstance = getAuth(getFirebaseApp());
-  }
-  return authInstance;
-}
-
 export function getFirebaseDb(): Firestore {
   if (!dbInstance) {
     dbInstance = getFirestore(getFirebaseApp());
@@ -58,46 +37,7 @@ export function getFirebaseDb(): Firestore {
   return dbInstance;
 }
 
-export function isAdminUser(user: User | null | undefined): boolean {
-  if (!user || !user.email) return false;
-  return user.email.trim().toLowerCase() === ADMIN_EMAIL && user.emailVerified;
-}
-
-export async function signInWithGoogle(): Promise<User> {
-  const auth = getFirebaseAuth();
-  const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: "select_account" });
-  const result = await signInWithPopup(auth, provider);
-  return result.user;
-}
-
-export async function signOutFirebase(): Promise<void> {
-  const auth = getFirebaseAuth();
-  await signOut(auth);
-}
-
-export function subscribeAuth(cb: (user: User | null) => void): Unsubscribe {
-  const auth = getFirebaseAuth();
-  return onAuthStateChanged(auth, cb);
-}
-
-// Strip undefined keys recursively so Firestore setDoc never rejects optional fields
-function stripUndefined<T>(val: T): T {
-  if (Array.isArray(val)) {
-    return val.map((item) => stripUndefined(item)) as unknown as T;
-  }
-  if (val && typeof val === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      if (v !== undefined) {
-        out[k] = stripUndefined(v);
-      }
-    }
-    return out as T;
-  }
-  return val;
-}
-
+// Public read-only real-time listeners (visitors & admin)
 export function subscribeWeapons(
   onData: (weapons: WeaponData[]) => void,
   onError?: (err: Error) => void
@@ -121,32 +61,6 @@ export function subscribeWeapons(
   );
 }
 
-export async function saveWeaponToCloud(weapon: WeaponData): Promise<void> {
-  const db = getFirebaseDb();
-  const clean = stripUndefined({ ...weapon, updatedAt: Date.now() });
-  await setDoc(doc(db, "weapons", weapon.id), clean);
-}
-
-export async function saveWeaponsBatchToCloud(weapons: WeaponData[]): Promise<void> {
-  if (weapons.length === 0) return;
-  const db = getFirebaseDb();
-  const now = Date.now();
-  // Firestore writeBatch limit is 500 operations per commit
-  for (let i = 0; i < weapons.length; i += 400) {
-    const batch = writeBatch(db);
-    const slice = weapons.slice(i, i + 400);
-    for (const w of slice) {
-      batch.set(doc(db, "weapons", w.id), stripUndefined({ ...w, updatedAt: now }));
-    }
-    await batch.commit();
-  }
-}
-
-export async function deleteWeaponFromCloud(weaponId: string): Promise<void> {
-  const db = getFirebaseDb();
-  await deleteDoc(doc(db, "weapons", weaponId));
-}
-
 export function subscribeTemplatePages(
   onData: (pages: TemplatePage[]) => void,
   onError?: (err: Error) => void
@@ -168,17 +82,6 @@ export function subscribeTemplatePages(
       if (onError) onError(err);
     }
   );
-}
-
-export async function saveTemplatePageToCloud(page: TemplatePage): Promise<void> {
-  const db = getFirebaseDb();
-  const clean = stripUndefined({ ...page, updatedAt: Date.now() });
-  await setDoc(doc(db, "templatePages", page.id), clean);
-}
-
-export async function deleteTemplatePageFromCloud(pageId: string): Promise<void> {
-  const db = getFirebaseDb();
-  await deleteDoc(doc(db, "templatePages", pageId));
 }
 
 export interface CloudCalibrationPayload {
@@ -211,8 +114,28 @@ export function subscribeCalibration(
   );
 }
 
+// All writes route through the server API with AES-256-GCM encryption + HMAC-SHA256 signing
+export async function saveWeaponToCloud(weapon: WeaponData): Promise<void> {
+  await sendEncryptedAdminMutation("saveWeapon", weapon);
+}
+
+export async function saveWeaponsBatchToCloud(weapons: WeaponData[]): Promise<void> {
+  if (weapons.length === 0) return;
+  await sendEncryptedAdminMutation("saveWeaponsBatch", weapons);
+}
+
+export async function deleteWeaponFromCloud(weaponId: string): Promise<void> {
+  await sendEncryptedAdminMutation("deleteWeapon", { id: weaponId });
+}
+
+export async function saveTemplatePageToCloud(page: TemplatePage): Promise<void> {
+  await sendEncryptedAdminMutation("saveTemplatePage", page);
+}
+
+export async function deleteTemplatePageFromCloud(pageId: string): Promise<void> {
+  await sendEncryptedAdminMutation("deleteTemplatePage", { id: pageId });
+}
+
 export async function saveCalibrationToCloud(cfg: CloudCalibrationPayload): Promise<void> {
-  const db = getFirebaseDb();
-  const clean = stripUndefined({ ...cfg, updatedAt: Date.now() });
-  await setDoc(doc(db, "appConfig", "calibration"), clean);
+  await sendEncryptedAdminMutation("saveCalibration", cfg);
 }
