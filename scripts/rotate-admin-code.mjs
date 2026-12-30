@@ -34,10 +34,13 @@ if (process.argv.includes("--push-vercel")) {
   fs.writeFileSync(tmpFile, hash, { mode: 0o600 });
   try {
     const fd = fs.openSync(tmpFile, "r");
-    const cmd = process.platform === "win32" ? "npx.cmd" : "npx";
-    const res = spawnSync(cmd, ["-y", "vercel@latest", "env", "add", "ADMIN_CODE_HASH", "production", "--type", "secret", "--force"], {
-      stdio: [fd, "inherit", "inherit"],
-      shell: process.platform === "win32"
+    const cmd = process.platform === "win32" ? "cmd.exe" : "npx";
+    const args =
+      process.platform === "win32"
+        ? ["/d", "/s", "/c", "npx -y vercel@latest env add ADMIN_CODE_HASH --environment production --type secret --force --confirm-name ADMIN_CODE_HASH"]
+        : ["-y", "vercel@latest", "env", "add", "ADMIN_CODE_HASH", "--environment", "production", "--type", "secret", "--force", "--confirm-name", "ADMIN_CODE_HASH"];
+    const res = spawnSync(cmd, args, {
+      stdio: [fd, "inherit", "inherit"]
     });
     fs.closeSync(fd);
     if (res.status !== 0) {
