@@ -1,0 +1,306 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Hypershot Weapon Analyzer
+// ===============================================================
+//
+// This security rules file assumes the following public catalog and
+// calibration data structures (no PII is stored in any collection):
+//
+// Collection: weapons
+// Document ID: {weaponId} (matches document field `id`)
+// Access: Public read-only; admin-only create, update, delete.
+// Fields:
+//   - id: string (required, immutable, == weaponId, 1..128 chars)
+//   - name: string (required, 1..140 chars)
+//   - imageUrl: string | null (optional, <= 2048 chars, http/https/relative path or empty)
+//   - loadout: string (required, 'Primary' | 'Secondary')
+//   - subloadout: string (required, 1..40 chars)
+//   - fireMode: string | null (optional, 'Auto' | 'Semi' | 'Burst')
+//   - miscSubtype: string | null (optional, <= 40 chars)
+//   - rarity: string | null (optional, 'Secret' | 'Mythic' | 'Legendary' | 'Epic' | 'Rare' | 'Uncommon' | 'Common')
+//   - obtainable: string | null (optional, <= 160 chars)
+//   - event: string | null (optional, <= 140 chars)
+//   - pageId: string | null (optional, <= 128 chars)
+//   - limited: bool (required)
+//   - stats: map (required, <= 16 keys)
+//   - spread: number (0..100) | list (<= 20 items) | null (optional)
+//   - p2wTier: string | null (optional, <= 60 chars)
+//   - similarity: string | null (optional, <= 240 chars)
+//   - reason: string | null (optional, <= 2000 chars)
+//   - reviewerTier: string | null (optional, <= 20 chars)
+//   - reviewerPerfection: number (0..100) | null (optional)
+//   - manualTier: string | null (optional, <= 20 chars)
+//   - falloff: map (<= 12 keys) | null (optional)
+//   - buffCount: int (0..10000) | null (optional)
+//   - nerfCount: int (0..10000) | null (optional)
+//   - lastBalanceType: string | null (optional, 'buff' | 'nerf')
+//   - balanceHistory: list (<= 100 items) | null (optional)
+//   - updatedAt: timestamp | int (>= 0) | string (<= 64 chars) | null (optional)
+//
+// Collection: templatePages
+// Document ID: {pageId} (matches document field `id`)
+// Access: Public read-only; admin-only create, update, delete.
+// Fields:
+//   - id: string (required, immutable, == pageId, 1..128 chars)
+//   - name: string (required, 1..120 chars)
+//   - mode: string (required, 'Event' | 'Battlepass' | 'Bundle')
+//   - themePreset: string (required, 1..40 chars)
+//   - subtitle: string | null (optional, <= 300 chars)
+//   - worthNote: string | null (optional, <= 1000 chars)
+//   - builtIn: bool | null (optional)
+//   - bannerImage: string | null (optional, <= 750000 chars, http/https/relative/data:image/ or empty)
+//   - updatedAt: timestamp | int (>= 0) | string (<= 64 chars) | null (optional)
+//
+// Collection: appConfig
+// Document ID: 'calibration' (only valid writable configId)
+// Access: Public read-only; admin-only create, update, delete for configId == 'calibration'.
+// Fields:
+//   - thresholds: map (required, <= 64 keys)
+//   - weights: map (required, <= 64 keys)
+//   - tierColors: map (required, <= 32 keys)
+//   - halfDirection: string (required, 'smaller_better' | 'larger_better')
+//   - conflicts: map (<= 64 keys) | null (optional)
+//   - thresholdVersion: int (1..10000) | null (optional)
+//   - updatedAt: timestamp | int (>= 0) | string (<= 64 chars) | null (optional)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Trusted bootstrap admin verified via Firebase Auth token claims only
+    function isAdmin() {
+      return isAuthenticated() &&
+        request.auth.token.email == 'rioagustiawan10188@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validStringLength(data, field, minLen, maxLen) {
+      return data[field] is string &&
+        data[field].size() >= minLen &&
+        data[field].size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is string &&
+          data[field].size() >= minLen &&
+          data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalEnum(data, field, allowedValues) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is string && data[field] in allowedValues);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] is bool;
+    }
+
+    function isValidOptionalNonNegInt(data, field, maxVal) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is int && data[field] >= 0 && data[field] <= maxVal);
+    }
+
+    function isValidOptionalTimestampLike(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] is timestamp ||
+        (data[field] is int && data[field] >= 0) ||
+        (data[field] is string && data[field].size() <= 64);
+    }
+
+    function isValidImageUrl(val) {
+      return val is string &&
+        val.size() <= 2048 &&
+        (val == '' ||
+          (val.size() >= 8 && val[0:8] == 'https://') ||
+          (val.size() >= 7 && val[0:7] == 'http://') ||
+          (val.size() >= 1 && val[0:1] == '/'));
+    }
+
+    function isValidBannerImage(val) {
+      return val is string &&
+        val.size() <= 750000 &&
+        (val == '' ||
+          (val.size() >= 8 && val[0:8] == 'https://') ||
+          (val.size() >= 7 && val[0:7] == 'http://') ||
+          (val.size() >= 1 && val[0:1] == '/') ||
+          (val.size() >= 11 && val[0:11] == 'data:image/'));
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidWeapon(weaponId) {
+      let data = request.resource.data;
+      let allowedKeys = [
+        'id', 'name', 'imageUrl', 'loadout', 'subloadout', 'fireMode',
+        'miscSubtype', 'rarity', 'obtainable', 'event', 'pageId', 'limited',
+        'stats', 'spread', 'p2wTier', 'similarity', 'reason', 'reviewerTier',
+        'reviewerPerfection', 'manualTier', 'falloff', 'buffCount', 'nerfCount',
+        'lastBalanceType', 'balanceHistory', 'updatedAt'
+      ];
+      let requiredKeys = ['id', 'name', 'loadout', 'subloadout', 'limited', 'stats'];
+
+      return hasOnlyAllowedFields(allowedKeys) &&
+        hasRequiredFields(requiredKeys) &&
+        // Required fields
+        validStringLength(data, 'id', 1, 128) &&
+        data.id == weaponId &&
+        validStringLength(data, 'name', 1, 140) &&
+        data.loadout in ['Primary', 'Secondary'] &&
+        validStringLength(data, 'subloadout', 1, 40) &&
+        data.limited is bool &&
+        data.stats is map &&
+        data.stats.keys().size() <= 16 &&
+        // Optional media & metadata fields
+        (!('imageUrl' in data) || data.imageUrl == null || isValidImageUrl(data.imageUrl)) &&
+        isValidOptionalEnum(data, 'fireMode', ['Auto', 'Semi', 'Burst']) &&
+        isValidOptionalString(data, 'miscSubtype', 0, 40) &&
+        isValidOptionalEnum(data, 'rarity', ['Secret', 'Mythic', 'Legendary', 'Epic', 'Rare', 'Uncommon', 'Common']) &&
+        isValidOptionalString(data, 'obtainable', 0, 160) &&
+        isValidOptionalString(data, 'event', 0, 140) &&
+        isValidOptionalString(data, 'pageId', 0, 128) &&
+        (!('spread' in data) ||
+          data.spread == null ||
+          (data.spread is number && data.spread >= 0 && data.spread <= 100) ||
+          (data.spread is list && data.spread.size() <= 20)) &&
+        isValidOptionalString(data, 'p2wTier', 0, 60) &&
+        isValidOptionalString(data, 'similarity', 0, 240) &&
+        isValidOptionalString(data, 'reason', 0, 2000) &&
+        isValidOptionalString(data, 'reviewerTier', 0, 20) &&
+        (!('reviewerPerfection' in data) ||
+          data.reviewerPerfection == null ||
+          (data.reviewerPerfection is number && data.reviewerPerfection >= 0 && data.reviewerPerfection <= 100)) &&
+        isValidOptionalString(data, 'manualTier', 0, 20) &&
+        (!('falloff' in data) ||
+          data.falloff == null ||
+          (data.falloff is map && data.falloff.keys().size() <= 12)) &&
+        // Optional balance tracking fields
+        isValidOptionalNonNegInt(data, 'buffCount', 10000) &&
+        isValidOptionalNonNegInt(data, 'nerfCount', 10000) &&
+        isValidOptionalEnum(data, 'lastBalanceType', ['buff', 'nerf']) &&
+        (!('balanceHistory' in data) ||
+          data.balanceHistory == null ||
+          (data.balanceHistory is list && data.balanceHistory.size() <= 100)) &&
+        isValidOptionalTimestampLike(data, 'updatedAt');
+    }
+
+    function isValidTemplatePage(pageId) {
+      let data = request.resource.data;
+      let allowedKeys = [
+        'id', 'name', 'mode', 'themePreset', 'subtitle',
+        'worthNote', 'builtIn', 'bannerImage', 'updatedAt'
+      ];
+      let requiredKeys = ['id', 'name', 'mode', 'themePreset'];
+
+      return hasOnlyAllowedFields(allowedKeys) &&
+        hasRequiredFields(requiredKeys) &&
+        validStringLength(data, 'id', 1, 128) &&
+        data.id == pageId &&
+        validStringLength(data, 'name', 1, 120) &&
+        data.mode in ['Event', 'Battlepass', 'Bundle'] &&
+        validStringLength(data, 'themePreset', 1, 40) &&
+        isValidOptionalString(data, 'subtitle', 0, 300) &&
+        isValidOptionalString(data, 'worthNote', 0, 1000) &&
+        isValidOptionalBool(data, 'builtIn') &&
+        (!('bannerImage' in data) || data.bannerImage == null || isValidBannerImage(data.bannerImage)) &&
+        isValidOptionalTimestampLike(data, 'updatedAt');
+    }
+
+    function isValidCalibrationConfig() {
+      let data = request.resource.data;
+      let allowedKeys = [
+        'thresholds', 'weights', 'tierColors', 'halfDirection',
+        'conflicts', 'thresholdVersion', 'updatedAt'
+      ];
+      let requiredKeys = ['thresholds', 'weights', 'tierColors', 'halfDirection'];
+
+      return hasOnlyAllowedFields(allowedKeys) &&
+        hasRequiredFields(requiredKeys) &&
+        data.thresholds is map &&
+        data.thresholds.keys().size() <= 64 &&
+        data.weights is map &&
+        data.weights.keys().size() <= 64 &&
+        data.tierColors is map &&
+        data.tierColors.keys().size() <= 32 &&
+        data.halfDirection in ['smaller_better', 'larger_better'] &&
+        (!('conflicts' in data) ||
+          data.conflicts == null ||
+          (data.conflicts is map && data.conflicts.keys().size() <= 64)) &&
+        (!('thresholdVersion' in data) ||
+          data.thresholdVersion == null ||
+          (data.thresholdVersion is int && data.thresholdVersion >= 1 && data.thresholdVersion <= 10000)) &&
+        isValidOptionalTimestampLike(data, 'updatedAt');
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Public weapon catalog: read-only for visitors, admin-only writes
+    match /weapons/{weaponId} {
+      allow read: if true;
+      allow create: if isAdmin() && isValidWeapon(weaponId);
+      allow update: if isAdmin() &&
+        areImmutableFieldsUnchanged(['id']) &&
+        isValidWeapon(weaponId);
+      allow delete: if isAdmin();
+    }
+
+    // Public event/battlepass/bundle template pages: read-only for visitors, admin-only writes
+    match /templatePages/{pageId} {
+      allow read: if true;
+      allow create: if isAdmin() && isValidTemplatePage(pageId);
+      allow update: if isAdmin() &&
+        areImmutableFieldsUnchanged(['id']) &&
+        isValidTemplatePage(pageId);
+      allow delete: if isAdmin();
+    }
+
+    // Public calibration settings: read-only for visitors, admin-only writes restricted to 'calibration'
+    match /appConfig/{configId} {
+      allow read: if true;
+      allow create: if isAdmin() &&
+        configId == 'calibration' &&
+        isValidCalibrationConfig();
+      allow update: if isAdmin() &&
+        configId == 'calibration' &&
+        isValidCalibrationConfig();
+      allow delete: if isAdmin() && configId == 'calibration';
+    }
+
+    // Default deny for all other paths and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

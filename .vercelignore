@@ -1,0 +1,14 @@
+rust-engine
+.next
+.venv
+__pycache__
+.gemini
+.hallmark
+*.joblib
+*.py
+*.log
+*.exe
+.vercel
+.env*
+out
+node_modules

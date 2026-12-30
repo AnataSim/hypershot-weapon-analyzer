@@ -1,0 +1,28 @@
+{
+  "name": "hypershot-weapon-analyzer",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:wasm": "cargo build --manifest-path rust-engine/Cargo.toml --target wasm32-unknown-unknown --release && node --input-type=module -e \"import fs from 'node:fs'; fs.copyFileSync('rust-engine/target/wasm32-unknown-unknown/release/hypershot_engine.wasm','public/hypershot_engine.wasm');\"",
+    "build:server": "cargo build --manifest-path rust-engine/Cargo.toml --features server --release --bin hypershot-server",
+    "build:rust": "npm run build:wasm && npm run build:server",
+    "build": "npm run build:rust && next build",
+    "start": "cargo run --manifest-path rust-engine/Cargo.toml --features server --release --bin hypershot-server",
+    "dev": "node --input-type=module -e \"import { spawn } from 'node:child_process'; const rust = spawn('cargo', ['run','--manifest-path','rust-engine/Cargo.toml','--features','server','--release','--bin','hypershot-server'], { stdio: 'inherit', env: { ...process.env, PORT: '8080' } }); const ui = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['next','dev'], { stdio: 'inherit', shell: process.platform === 'win32', env: { ...process.env, NEXT_DEV_PROXY: '1' } }); const stop = () => { rust.kill(); ui.kill(); process.exit(0); }; process.on('SIGINT', stop); process.on('SIGTERM', stop); ui.on('exit', (code) => { rust.kill(); process.exit(code ?? 0); });\"",
+    "test": "cargo test --manifest-path rust-engine/Cargo.toml --all-features"
+  },
+  "dependencies": {
+    "firebase": "^13.5.1",
+    "html-to-image": "^2.3.7",
+    "next": "^15.1.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.7.2"
+  }
+}

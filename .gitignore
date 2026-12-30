@@ -1,0 +1,24 @@
+# Dependencies & build outputs
+node_modules/
+.next/
+out/
+.vercel
+.env*
+
+# Rust build artifacts (keep public/hypershot_engine.wasm committed for Vercel)
+rust-engine/target/
+*.exe
+
+# Python virtualenvs & caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Local agent / tool caches & logs
+.gemini/
+.hallmark/
+*.log
+.DS_Store
+Thumbs.db

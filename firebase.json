@@ -1,0 +1,22 @@
+{
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json",
+    "database": "(default)",
+    "location": "asia-southeast2"
+  },
+  "auth": {
+    "providers": {
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "Hypershot Weapon Analyzer",
+        "supportEmail": "rioagustiawan10188@gmail.com",
+        "authorizedRedirectUris": [
+          "https://hypershot-weapon-analyzer.firebaseapp.com/__/auth/handler",
+          "https://hypershot-weapon-analyzer.vercel.app",
+          "http://localhost:3000",
+          "http://localhost:8080"
+        ]
+      }
+    }
+  }
+}
