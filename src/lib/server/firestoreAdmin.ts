@@ -166,7 +166,7 @@ export async function claimSingleUseTokenAtomically(
     throw new Error("Invalid token hash.");
   }
   const token = await getServiceIdToken();
-  const docName = `${DOCS_ROOT}/_adminSecurity/${bucket}/${tokenHashHex}`;
+  const docName = `${DOCS_ROOT}/_adminSecurity/state/${bucket}/${tokenHashHex}`;
   const res = await fetch(`${FIRESTORE_BASE}:commit`, {
     method: "POST",
     headers: {
@@ -187,16 +187,20 @@ export async function claimSingleUseTokenAtomically(
   });
 
   if (res.ok) return true;
-  // HTTP 400 FAILED_PRECONDITION or 409 ALREADY_EXISTS means another request already claimed it
-  if (res.status === 400 || res.status === 409) {
-    return false;
+  if (res.status === 409) return false;
+  if (res.status === 400) {
+    const errText = await res.text().catch(() => "");
+    if (errText.includes("FAILED_PRECONDITION") || errText.includes("ALREADY_EXISTS")) {
+      return false;
+    }
+    throw new Error(`Atomic token claim invalid request: ${errText.slice(0, 200)}`);
   }
   throw new Error(`Atomic token claim failed (${res.status}).`);
 }
 
 export async function isCodeAlreadyConsumed(codeFingerprintHex: string): Promise<boolean> {
   if (!/^[0-9a-f]{64}$/.test(codeFingerprintHex)) return true;
-  const doc = await getPrivateSecurityDoc(`consumedCodes/${codeFingerprintHex}`);
+  const doc = await getPrivateSecurityDoc(`state/consumedCodes/${codeFingerprintHex}`);
   return doc.exists;
 }
 
@@ -207,8 +211,8 @@ export async function checkDistributedLoginLockout(ipHashHex: string): Promise<{
 }> {
   const now = Date.now();
   const [ipDoc, globalDoc] = await Promise.all([
-    getPrivateSecurityDoc(`lockouts/ip_${ipHashHex}`),
-    getPrivateSecurityDoc("lockouts/global_login")
+    getPrivateSecurityDoc(`state/lockouts/ip_${ipHashHex}`),
+    getPrivateSecurityDoc("state/lockouts/global_login")
   ]);
 
   const ipLockedUntil = Number(ipDoc.data.lockedUntil || 0);
@@ -228,13 +232,13 @@ export async function recordDistributedLoginFailure(ipHashHex: string): Promise<
   const windowMs = 15 * 60 * 1000;
 
   const updateBucket = async (docKey: string, maxAttempts: number) => {
-    const cur = await getPrivateSecurityDoc(`lockouts/${docKey}`);
+    const cur = await getPrivateSecurityDoc(`state/lockouts/${docKey}`);
     const windowStart = Number(cur.data.windowStart || 0);
     const inWindow = now - windowStart < windowMs;
     const fails = (inWindow ? Number(cur.data.fails || 0) : 0) + 1;
     const lockedUntil = fails >= maxAttempts ? now + windowMs : 0;
 
-    await fetch(`${FIRESTORE_BASE}/_adminSecurity/lockouts/${docKey}`, {
+    await fetch(`${FIRESTORE_BASE}/_adminSecurity/state/lockouts/${docKey}`, {
       method: "PATCH",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -259,7 +263,7 @@ export async function recordDistributedLoginFailure(ipHashHex: string): Promise<
 
 export async function clearDistributedLoginFailures(ipHashHex: string): Promise<void> {
   const token = await getServiceIdToken();
-  await fetch(`${FIRESTORE_BASE}/_adminSecurity/lockouts/ip_${ipHashHex}`, {
+  await fetch(`${FIRESTORE_BASE}/_adminSecurity/state/lockouts/ip_${ipHashHex}`, {
     method: "DELETE",
     headers: { Authorization: `Bearer ${token}` }
   }).catch(() => {});
