@@ -226,9 +226,9 @@ export async function initRustEngine(): Promise<boolean> {
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
-    const url = "/hypershot_engine.wasm";
+    const url = "/hypershot_engine.wasm?v=2.2.0";
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { cache: "no-cache" });
       if (!res.ok) throw new Error(`HTTP ${res.status} loading ${url}`);
 
       let instance: WebAssembly.Instance;
