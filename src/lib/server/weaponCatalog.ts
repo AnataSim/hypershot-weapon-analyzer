@@ -321,11 +321,14 @@ export function resolveSingleWeaponImage(rawName: string, catalog: CatalogWeapon
       confidence: 0
     };
   }
-  const safeImg = sanitizeImageUrl(hit.entry.public_image_url, false) || null;
+  const rawSafeImg = sanitizeImageUrl(hit.entry.public_image_url, false) || null;
+  const cutoutImg = rawSafeImg
+    ? `/api/weapon-cutout?u=${encodeURIComponent(rawSafeImg)}`
+    : null;
   return {
     matchedName: hit.entry.name,
     rarity: hit.entry.rarity || null,
-    imageUrl: safeImg,
+    imageUrl: cutoutImg,
     confidence: Math.round(hit.confidence * 1000) / 1000
   };
 }

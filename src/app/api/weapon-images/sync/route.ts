@@ -62,8 +62,10 @@ export async function POST(req: Request) {
         ? resolveSingleWeaponImage(name, catalog)
         : { matchedName: null, rarity: null, imageUrl: null, confidence: 0 };
 
-      const currentIsHsvalues = curImg.includes(HSVALUES_HOST_MARKER);
-      const clearInvalid = !resolved.imageUrl && currentIsHsvalues;
+      const currentIsHsvalues =
+        curImg.includes(HSVALUES_HOST_MARKER) || curImg.startsWith("/api/weapon-cutout?u=");
+      const isManualCutout = curImg.startsWith("data:image/");
+      const clearInvalid = !resolved.imageUrl && currentIsHsvalues && !isManualCutout;
 
       return {
         id,

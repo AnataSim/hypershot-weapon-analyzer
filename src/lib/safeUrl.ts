@@ -6,7 +6,7 @@ const PRIVATE_HOST_RE =
   /^(localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|0\.0\.0\.0|\[::1\]|::1)$/i;
 
 const RASTER_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
-const SAFE_RELATIVE_PATH_RE = /^\/[A-Za-z0-9._/-]+$/;
+const SAFE_RELATIVE_PATH_RE = /^\/[A-Za-z0-9._~:/?#@!$&*+,;=%-]+$/;
 const UNSAFE_CSS_CHARS_RE = /['"()\\\r\n\t<>`]/;
 
 export function sanitizeImageUrl(raw: unknown, allowRasterDataUri = false): string | undefined {
@@ -39,6 +39,22 @@ export function sanitizeImageUrl(raw: unknown, allowRasterDataUri = false): stri
   } catch {
     return undefined;
   }
+}
+
+const HSVALUES_IMAGE_PREFIX =
+  "https://uepsjpdgejyqrnhysjkj.supabase.co/storage/v1/object/public/weapon-images/";
+
+/**
+ * Resolves any weapon image URL (raw hsvalues URL, cutout proxy path, or manual transparent data URI)
+ * into a background-free, upscaled cutout image source safe for rendering.
+ */
+export function resolveCleanWeaponImageSrc(raw: unknown): string | undefined {
+  const safe = sanitizeImageUrl(raw, true);
+  if (!safe) return undefined;
+  if (safe.startsWith(HSVALUES_IMAGE_PREFIX)) {
+    return `/api/weapon-cutout?u=${encodeURIComponent(safe)}`;
+  }
+  return safe;
 }
 
 const SAFE_COLOR_HEX_RE = /^#[0-9a-fA-F]{3,8}$/;

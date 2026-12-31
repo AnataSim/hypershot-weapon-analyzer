@@ -158,7 +158,7 @@ function sanitizeWeaponRecord(raw: unknown): Record<string, unknown> {
     falloff: sanitizeFalloff(w.falloff)
   };
 
-  const img = sanitizeImageUrl(w.imageUrl, false);
+  const img = sanitizeImageUrl(w.imageUrl, true);
   if (img) out.imageUrl = img;
 
   if (typeof w.fireMode === "string" && VALID_FIRE_MODES.has(w.fireMode)) {

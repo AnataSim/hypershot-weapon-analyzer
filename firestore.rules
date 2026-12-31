@@ -129,15 +129,18 @@ service cloud.firestore {
         (data[field] is string && data[field].size() <= 64);
     }
 
-    // Allows empty string '', HTTPS URLs (https://...), or safe root-relative paths (/...).
-    // Uses a positive allowlist regex; rejects http://, protocol-relative //, path traversal ..,
+    // Allows empty string '', HTTPS URLs (https://...), safe root-relative paths (/... including query params),
+    // or raster-only base64 data URIs (png, webp, jpeg, jpg) up to 450,000 chars.
+    // Explicitly rejects http://, protocol-relative //, path traversal .., data:image/svg+xml,
     // quotes, parens, angle brackets, backticks, backslashes, and whitespace.
     function isValidImageUrl(val) {
       return val is string &&
-        val.size() <= 2048 &&
         (val == '' ||
-          val.matches('^https://[A-Za-z0-9._~:/?#@!$&*+,;=%-]+$') ||
-          (val.matches('^/[A-Za-z0-9._/-]+$') && val[1:2] != '/' && !val.matches('.*\\.\\..*')));
+          (val.size() <= 2048 && (
+            val.matches('^https://[A-Za-z0-9._~:/?#@!$&*+,;=%-]+$') ||
+            (val.matches('^/[A-Za-z0-9._~:/?#@!$&*+,;=%-]+$') && val[1:2] != '/' && !val.matches('.*\\.\\..*'))
+          )) ||
+          (val.size() <= 450000 && val.matches('^data:image/(png|webp|jpeg|jpg);base64,[A-Za-z0-9+/]+={0,2}$')));
     }
 
     // Allows empty string '', HTTPS URLs, safe root-relative paths, or raster-only base64 data URIs

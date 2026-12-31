@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
+import { resolveCleanWeaponImageSrc } from "@/lib/safeUrl";
 import {
   SUB_LOADOUTS,
   MISC_ARCHETYPES,
@@ -138,6 +139,10 @@ export function InputModal({
   const [ocrStatus, setOcrStatus] = useState("");
   const [weaponImageUrl, setWeaponImageUrl] = useState("");
   const [fetchingPhoto, setFetchingPhoto] = useState(false);
+  const [convertingManualPhoto, setConvertingManualPhoto] = useState(false);
+  const [photoStatus, setPhotoStatus] = useState("");
+  const [photoNotFound, setPhotoNotFound] = useState(false);
+  const manualPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const [singleSpread, setSingleSpread] = useState("");
   const [spreadBars, setSpreadBars] = useState<string[]>(Array(10).fill("0"));
   const [manualTier, setManualTier] = useState("");
@@ -162,6 +167,8 @@ export function InputModal({
     setMode("manual");
     setErrorMsg("");
     setOcrStatus("");
+    setPhotoStatus("");
+    setPhotoNotFound(false);
     setParsedItems([]);
 
     if (editingWeapon) {
@@ -265,23 +272,43 @@ export function InputModal({
 
   const photoReqSeq = useRef(0);
 
-  const fetchWeaponPhoto = async (targetName: string) => {
+  const fetchWeaponPhoto = async (targetName: string, explicitReload = false) => {
     const clean = targetName.trim();
     const reqId = ++photoReqSeq.current;
     if (clean.length < 3) {
-      setWeaponImageUrl("");
+      if (!weaponImageUrl.startsWith("data:image/")) {
+        setWeaponImageUrl("");
+      }
+      setPhotoNotFound(false);
       setFetchingPhoto(false);
       return;
     }
     setFetchingPhoto(true);
+    if (explicitReload) {
+      setPhotoStatus("");
+      setPhotoNotFound(false);
+    }
     try {
-      const res = await fetch(`/api/weapon-image?name=${encodeURIComponent(clean)}`);
+      const refreshParam = explicitReload ? "&refresh=1" : "";
+      const res = await fetch(`/api/weapon-image?name=${encodeURIComponent(clean)}${refreshParam}`);
       if (!res.ok || reqId !== photoReqSeq.current) return;
       const data = await res.json();
       if (reqId !== photoReqSeq.current) return;
-      setWeaponImageUrl(data?.imageUrl || "");
+      if (data?.imageUrl) {
+        setWeaponImageUrl(data.imageUrl);
+        setPhotoNotFound(false);
+        setPhotoStatus("Fetched from hsvalues.com — background removed & HD sharpened.");
+      } else {
+        setPhotoNotFound(true);
+        if (!weaponImageUrl.startsWith("data:image/")) {
+          setWeaponImageUrl("");
+        }
+        if (explicitReload) {
+          setPhotoStatus("Not listed on hsvalues.com yet — use + Add Manual to convert an in-game screenshot.");
+        }
+      }
     } catch {
-      // abaikan jika offline
+      // ignore offline errors
     } finally {
       if (reqId === photoReqSeq.current) {
         setFetchingPhoto(false);
@@ -289,17 +316,62 @@ export function InputModal({
     }
   };
 
+  const handleManualWeaponPhotoUpload = async (file: File | null) => {
+    if (!file) return;
+    setErrorMsg("");
+    setPhotoStatus("");
+    setConvertingManualPhoto(true);
+    try {
+      const fd = new FormData();
+      fd.append("image", file);
+      const res = await fetch("/api/weapon-cutout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "X-HS-Requested-With": "Hypershot-WebCrypto"
+        },
+        body: fd
+      });
+      const rawText = await res.text();
+      let data: { dataUrl?: string; error?: string };
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        setErrorMsg(`Image converter returned non-JSON response (HTTP ${res.status}).`);
+        return;
+      }
+      if (!res.ok || !data.dataUrl) {
+        setErrorMsg(data.error || "Failed to convert manual weapon image.");
+        return;
+      }
+      photoReqSeq.current += 1;
+      setWeaponImageUrl(data.dataUrl);
+      setPhotoNotFound(false);
+      setPhotoStatus("In-game HUD/numbers & background removed — upscaled to 384x384 HD cutout.");
+    } catch (err: unknown) {
+      setErrorMsg("Failed to convert weapon image: " + (err instanceof Error ? err.message : String(err)));
+    } finally {
+      setConvertingManualPhoto(false);
+      if (manualPhotoInputRef.current) {
+        manualPhotoInputRef.current.value = "";
+      }
+    }
+  };
+
   useEffect(() => {
     if (!open || mode !== "manual") return;
+    if (weaponImageUrl.startsWith("data:image/")) return;
     const clean = name.trim();
     if (clean.length < 3) {
       setWeaponImageUrl("");
+      setPhotoNotFound(false);
       return;
     }
     const timer = setTimeout(() => {
-      fetchWeaponPhoto(clean);
+      fetchWeaponPhoto(clean, false);
     }, 450);
     return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [name, open, mode]);
 
   useEffect(() => {
@@ -925,12 +997,62 @@ export function InputModal({
               <div className="grid-2">
                 <div className="field-group">
                   <label>Weapon name</label>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <input type="text" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Apex Monarch" />
-                    <button type="button" onClick={() => fetchWeaponPhoto(name)} disabled={fetchingPhoto} style={{ whiteSpace: "nowrap" }}>
-                      {fetchingPhoto ? "Fetching..." : "Fetch Photo"}
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      type="text"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="e.g. Apex Monarch"
+                      style={{ flex: 1, minWidth: 0 }}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn ghost"
+                      onClick={() => fetchWeaponPhoto(name, true)}
+                      disabled={fetchingPhoto || convertingManualPhoto}
+                      title="Reload & auto-remove BG from hsvalues.com"
+                      aria-label="Reload weapon photo from hsvalues.com"
+                      style={{ flexShrink: 0 }}
+                    >
+                      <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.1"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        className={fetchingPhoto ? "spin-anim" : ""}
+                        aria-hidden="true"
+                      >
+                        <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                        <polyline points="21 3 21 9 15 9" />
+                      </svg>
                     </button>
+                    <button
+                      type="button"
+                      className={photoNotFound && !weaponImageUrl ? "primary" : "ghost"}
+                      onClick={() => manualPhotoInputRef.current?.click()}
+                      disabled={convertingManualPhoto || fetchingPhoto}
+                      title="Upload in-game weapon tile to strip numbers/traits, remove BG, and upscale"
+                      style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                    >
+                      {convertingManualPhoto ? "Converting..." : "+ Add Manual"}
+                    </button>
+                    <input
+                      ref={manualPhotoInputRef}
+                      type="file"
+                      accept="image/*"
+                      style={{ display: "none" }}
+                      onChange={(e) => handleManualWeaponPhotoUpload(e.target.files?.[0] || null)}
+                    />
                   </div>
+                  {photoNotFound && !weaponImageUrl && !convertingManualPhoto && (
+                    <div className="muted" style={{ fontSize: "0.75rem", marginTop: 4 }}>
+                      Not listed on hsvalues.com yet — click <strong>+ Add Manual</strong> to extract &amp; upscale an in-game weapon image.
+                    </div>
+                  )}
                 </div>
                 <div className="field-group">
                   <label>
@@ -948,10 +1070,56 @@ export function InputModal({
                 </div>
               </div>
 
-              {weaponImageUrl && (
-                <div className="photo-preview-row">
-                  <img src={weaponImageUrl} alt={name} />
-                  <div className="muted">Weapon photo loaded from hsvalues.com.</div>
+              {weaponImageUrl && resolveCleanWeaponImageSrc(weaponImageUrl) && (
+                <div className="photo-preview-row" style={{ justifyContent: "space-between", gap: 12 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+                    <div
+                      className={`armory-thumb ${rarity ? `rarity-frame rarity-${rarity.toLowerCase()}` : ""}`}
+                      style={{ width: 56, height: 56, flexShrink: 0 }}
+                    >
+                      <img src={resolveCleanWeaponImageSrc(weaponImageUrl)} alt={name || "Weapon cutout"} />
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: "0.82rem", fontWeight: 600 }}>
+                        {weaponImageUrl.startsWith("data:image/")
+                          ? "Manual Cutout (HUD/BG Removed + 384px HD Upscaled)"
+                          : "hsvalues.com Cutout (BG Removed + HD Sharpened)"}
+                      </div>
+                      <div className="muted" style={{ fontSize: "0.75rem" }}>
+                        {photoStatus || "Transparent weapon sprite ready — fits any rarity frame cleanly."}
+                      </div>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                    <a
+                      href={resolveCleanWeaponImageSrc(weaponImageUrl)}
+                      download={`${(name.trim() || "weapon").toLowerCase().replace(/[^a-z0-9]+/g, "-")}-cutout.webp`}
+                      className="ghost"
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        padding: "6px 10px",
+                        borderRadius: "var(--r-sm)",
+                        border: "1px solid var(--line-1)",
+                        fontSize: "0.76rem",
+                        textDecoration: "none",
+                        color: "var(--ink-1)"
+                      }}
+                    >
+                      Download
+                    </a>
+                    <button
+                      type="button"
+                      className="ghost"
+                      style={{ fontSize: "0.76rem", padding: "6px 10px" }}
+                      onClick={() => {
+                        setWeaponImageUrl("");
+                        setPhotoStatus("");
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </div>
               )}
 

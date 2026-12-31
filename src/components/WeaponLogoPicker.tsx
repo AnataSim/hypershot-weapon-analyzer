@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useMemo, useRef } from "react";
-import { sanitizeImageUrl } from "@/lib/safeUrl";
+import { resolveCleanWeaponImageSrc } from "@/lib/safeUrl";
 import type { WeaponData } from "./InputModal";
 
 function getInitials(name: string): string {
@@ -129,8 +129,8 @@ export function CompareLogoPicker({
                 <span className={`logo-slot-num s${idx + 1}`}>{idx + 1}</span>
                 {selected ? (
                   <>
-                    {sanitizeImageUrl(selected.imageUrl, false) ? (
-                      <img src={sanitizeImageUrl(selected.imageUrl, false)} alt={selected.name} className="logo-tile-img" />
+                    {resolveCleanWeaponImageSrc(selected.imageUrl) ? (
+                      <img src={resolveCleanWeaponImageSrc(selected.imageUrl)} alt={selected.name} className="logo-tile-img" />
                     ) : (
                       <span className="weapon-thumb-placeholder">{getInitials(selected.name)}</span>
                     )}
@@ -202,8 +202,8 @@ export function CompareLogoPicker({
                 className={tileClass}
                 onClick={() => handleTileClick(w.id)}
               >
-                {sanitizeImageUrl(w.imageUrl, false) ? (
-                  <img src={sanitizeImageUrl(w.imageUrl, false)} alt={w.name} className="logo-tile-img" loading="lazy" />
+                {resolveCleanWeaponImageSrc(w.imageUrl) ? (
+                  <img src={resolveCleanWeaponImageSrc(w.imageUrl)} alt={w.name} className="logo-tile-img" loading="lazy" />
                 ) : (
                   <span className="weapon-thumb-placeholder">{getInitials(w.name)}</span>
                 )}
@@ -294,8 +294,8 @@ export function SingleWeaponLogoPicker({
                 className={`logo-tile ${w.rarity ? `rarity-frame rarity-${w.rarity.toLowerCase()}` : ""} ${active ? "picked picked-s1" : ""}`}
                 onClick={() => onSelect(w.id)}
               >
-                {sanitizeImageUrl(w.imageUrl, false) ? (
-                  <img src={sanitizeImageUrl(w.imageUrl, false)} alt={w.name} className="logo-tile-img" loading="lazy" />
+                {resolveCleanWeaponImageSrc(w.imageUrl) ? (
+                  <img src={resolveCleanWeaponImageSrc(w.imageUrl)} alt={w.name} className="logo-tile-img" loading="lazy" />
                 ) : (
                   <span className="weapon-thumb-placeholder">{getInitials(w.name)}</span>
                 )}

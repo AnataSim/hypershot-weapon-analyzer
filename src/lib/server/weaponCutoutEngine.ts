@@ -1,0 +1,989 @@
+import sharp from "sharp";
+import cutoutModelRaw from "@/lib/server/weaponCutoutModel.json";
+
+interface CutoutModelData {
+  version: number;
+  featureCount: number;
+  classes: string[];
+  mean: number[];
+  scale: number[];
+  coefs: number[][][];
+  intercepts: number[][];
+  srKernel5x5: number[][];
+}
+
+const CUTOUT_MODEL = cutoutModelRaw as CutoutModelData;
+
+const WORK_GRID = 160;
+const OUTPUT_SIZE = 384;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function medianOf(vals: number[]): number {
+  if (vals.length === 0) return 0;
+  const s = [...vals].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length & 1 ? s[m] : 0.5 * (s[m - 1] + s[m]);
+}
+
+function vecNorm3(a: [number, number, number], b: [number, number, number]): number {
+  const dr = a[0] - b[0];
+  const dg = a[1] - b[1];
+  const db = a[2] - b[2];
+  return Math.sqrt(dr * dr + dg * dg + db * db);
+}
+
+/**
+ * Estimates whether the input is an in-game rarity tile (rounded glowing frame + 1D vertical gradient + HUD)
+ * or a solid black-box render (like hsvalues.com), returning row background BG(y) and outer frame mask.
+ */
+function estimateTileFrameAndRowBg(
+  rgb: Uint8Array,
+  w: number,
+  h: number
+): { bgRows: Float32Array; frameMask: Uint8Array; hasTileFrame: boolean } {
+  const xL1 = Math.max(1, Math.trunc(w * 0.095));
+  const xL2 = Math.max(xL1 + 1, Math.trunc(w * 0.165));
+  const xR1 = Math.min(w - 2, Math.trunc(w * 0.835));
+  const xR2 = Math.min(w - 1, Math.max(xR1 + 1, Math.trunc(w * 0.905)));
+
+  const rowStripMedian = (y: number, x1: number, x2: number): [number, number, number] => {
+    const rs: number[] = [];
+    const gs: number[] = [];
+    const bs: number[] = [];
+    for (let x = x1; x < x2; x++) {
+      const idx = (y * w + x) * 3;
+      rs.push(rgb[idx]);
+      gs.push(rgb[idx + 1]);
+      bs.push(rgb[idx + 2]);
+    }
+    return [medianOf(rs), medianOf(gs), medianOf(bs)];
+  };
+
+  const midY1 = Math.trunc(h * 0.28);
+  const midY2 = Math.max(midY1 + 2, Math.trunc(h * 0.68));
+  const leftMids: [number, number, number][] = [];
+  const rightMids: [number, number, number][] = [];
+  for (let y = midY1; y < midY2; y++) {
+    leftMids.push(rowStripMedian(y, xL1, xL2));
+    rightMids.push(rowStripMedian(y, xR1, xR2));
+  }
+
+  const innerMed: [number, number, number] = [
+    0.5 * (medianOf(leftMids.map((c) => c[0])) + medianOf(rightMids.map((c) => c[0]))),
+    0.5 * (medianOf(leftMids.map((c) => c[1])) + medianOf(rightMids.map((c) => c[1]))),
+    0.5 * (medianOf(leftMids.map((c) => c[2])) + medianOf(rightMids.map((c) => c[2])))
+  ];
+
+  const edgeW = Math.max(2, Math.trunc(Math.min(w, h) * 0.045));
+  const sampleRectMedian = (x1: number, y1: number, x2: number, y2: number): [number, number, number] => {
+    const rs: number[] = [];
+    const gs: number[] = [];
+    const bs: number[] = [];
+    for (let y = y1; y < y2; y++) {
+      for (let x = x1; x < x2; x++) {
+        const idx = (y * w + x) * 3;
+        rs.push(rgb[idx]);
+        gs.push(rgb[idx + 1]);
+        bs.push(rgb[idx + 2]);
+      }
+    }
+    return [medianOf(rs), medianOf(gs), medianOf(bs)];
+  };
+
+  const topEdge = sampleRectMedian(Math.trunc(w * 0.25), 0, Math.trunc(w * 0.75), edgeW);
+  const leftEdge = sampleRectMedian(0, Math.trunc(h * 0.25), edgeW, Math.trunc(h * 0.75));
+  const rightEdge = sampleRectMedian(w - edgeW, Math.trunc(h * 0.25), w, Math.trunc(h * 0.75));
+  const edgeDiff = Math.max(
+    vecNorm3(topEdge, innerMed),
+    vecNorm3(leftEdge, innerMed),
+    vecNorm3(rightEdge, innerMed)
+  );
+
+  const isBlackBox = Math.max(innerMed[0], innerMed[1], innerMed[2]) < 14.0 && edgeDiff < 28.0;
+  const bgRows = new Float32Array(h * 3);
+  const frameMask = new Uint8Array(w * h);
+
+  if (isBlackBox) {
+    const allMid = [...leftMids, ...rightMids];
+    const baseR = Math.min(6.0, medianOf(allMid.map((c) => c[0])));
+    const baseG = Math.min(6.0, medianOf(allMid.map((c) => c[1])));
+    const baseB = Math.min(6.0, medianOf(allMid.map((c) => c[2])));
+    for (let y = 0; y < h; y++) {
+      bgRows[y * 3] = baseR;
+      bgRows[y * 3 + 1] = baseG;
+      bgRows[y * 3 + 2] = baseB;
+    }
+
+    // Detect & mask any outer 5% crop border strip (e.g. thin brown edge bar on hsvalues crops)
+    const maxBorderX = Math.max(1, Math.trunc(w * 0.05));
+    const checkCols: number[] = [];
+    for (let x = 0; x < maxBorderX; x++) checkCols.push(x);
+    for (let x = Math.min(w - 1, Math.trunc(w * 0.95)); x < w; x++) checkCols.push(x);
+    for (const x of checkCols) {
+      let nonBlack = 0;
+      for (let y = 0; y < h; y++) {
+        const idx = (y * w + x) * 3;
+        const d = vecNorm3([rgb[idx], rgb[idx + 1], rgb[idx + 2]], [baseR, baseG, baseB]);
+        if (d > 12.0) nonBlack++;
+      }
+      if (nonBlack / h > 0.52) {
+        for (let y = 0; y < h; y++) frameMask[y * w + x] = 1;
+      }
+    }
+
+    const maxBorderY = Math.max(1, Math.trunc(h * 0.05));
+    const checkRows: number[] = [];
+    for (let y = 0; y < maxBorderY; y++) checkRows.push(y);
+    for (let y = Math.min(h - 1, Math.trunc(h * 0.95)); y < h; y++) checkRows.push(y);
+    for (const y of checkRows) {
+      let nonBlack = 0;
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 3;
+        const d = vecNorm3([rgb[idx], rgb[idx + 1], rgb[idx + 2]], [baseR, baseG, baseB]);
+        if (d > 12.0) nonBlack++;
+      }
+      if (nonBlack / w > 0.52) {
+        for (let x = 0; x < w; x++) frameMask[y * w + x] = 1;
+      }
+    }
+
+    return { bgRows, frameMask, hasTileFrame: false };
+  }
+
+  // In-game rarity tile: estimate 1D vertical background gradient BG(y)
+  // Top half samples right strip (weapon barrel is top-left); bottom half samples left strip (weapon stock is bottom-right)
+  const yStart = Math.max(1, Math.trunc(h * 0.12));
+  const yEnd = Math.min(h - 1, Math.trunc(h * 0.86));
+  const rawRowCols: Array<[number, number, number]> = new Array(h);
+
+  for (let y = yStart; y < yEnd; y++) {
+    const cl = rowStripMedian(y, xL1, xL2);
+    const cr = rowStripMedian(y, xR1, xR2);
+    const diffLR = vecNorm3(cl, cr);
+    const normL = Math.sqrt(cl[0] * cl[0] + cl[1] * cl[1] + cl[2] * cl[2]);
+    const normR = Math.sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+
+    if (diffLR < 14.0) {
+      rawRowCols[y] = [0.5 * (cl[0] + cr[0]), 0.5 * (cl[1] + cr[1]), 0.5 * (cl[2] + cr[2])];
+    } else if (y < h * 0.48) {
+      rawRowCols[y] = normR <= normL + 25.0 ? cr : cl;
+    } else {
+      rawRowCols[y] = normL <= normR + 25.0 ? cl : cr;
+    }
+  }
+
+  // Extrapolate top (0..yStart) and bottom (yEnd..h) linearly from clean interior gradient slope
+  const slopeSpan = Math.max(4, Math.trunc((yEnd - yStart) * 0.25));
+  for (let c = 0; c < 3; c++) {
+    const topSlope = (rawRowCols[yStart + slopeSpan][c] - rawRowCols[yStart][c]) / slopeSpan;
+    const botSlope = (rawRowCols[yEnd - 1][c] - rawRowCols[yEnd - 1 - slopeSpan][c]) / slopeSpan;
+    for (let y = 0; y < yStart; y++) {
+      if (!rawRowCols[y]) rawRowCols[y] = [0, 0, 0];
+      rawRowCols[y][c] = clamp(rawRowCols[yStart][c] - topSlope * (yStart - y), 0, 255);
+    }
+    for (let y = yEnd; y < h; y++) {
+      if (!rawRowCols[y]) rawRowCols[y] = [0, 0, 0];
+      rawRowCols[y][c] = clamp(rawRowCols[yEnd - 1][c] + botSlope * (y - (yEnd - 1)), 0, 255);
+    }
+  }
+
+  // 1D median + box smoothing across y
+  const radSmooth = Math.max(3, Math.trunc(h / 14));
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - radSmooth);
+    const y1 = Math.min(h - 1, y + radSmooth);
+    for (let c = 0; c < 3; c++) {
+      const win: number[] = [];
+      for (let yy = y0; yy <= y1; yy++) win.push(rawRowCols[yy][c]);
+      bgRows[y * 3 + c] = medianOf(win);
+    }
+  }
+
+  // Mask rounded rarity outer border (~10.6% inset, ~17.5% corner radius)
+  const padX = w * 0.106;
+  const padY = h * 0.106;
+  const rad = Math.min(w, h) * 0.175;
+  const cx = (w - 1) * 0.5;
+  const cy = (h - 1) * 0.5;
+  const hx = Math.max(1.0, (w - 2.0 * padX) * 0.5 - rad);
+  const hy = Math.max(1.0, (h - 2.0 * padY) * 0.5 - rad);
+
+  for (let y = 0; y < h; y++) {
+    const qy = Math.max(Math.abs(y - cy) - hy, 0.0);
+    for (let x = 0; x < w; x++) {
+      const qx = Math.max(Math.abs(x - cx) - hx, 0.0);
+      const sdf = Math.sqrt(qx * qx + qy * qy) - rad;
+      if (sdf >= 0.0) {
+        frameMask[y * w + x] = 1;
+      }
+    }
+  }
+
+  return { bgRows, frameMask, hasTileFrame: true };
+}
+
+function boxMean2D(src: Float32Array, w: number, h: number, radius: number): Float32Array {
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(w - 1, x + radius);
+      let s = 0;
+      for (let xx = x0; xx <= x1; xx++) s += src[rowOff + xx];
+      tmp[rowOff + x] = s / (x1 - x0 + 1);
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) {
+      const y0 = Math.max(0, y - radius);
+      const y1 = Math.min(h - 1, y + radius);
+      let s = 0;
+      for (let yy = y0; yy <= y1; yy++) s += tmp[yy * w + x];
+      out[y * w + x] = s / (y1 - y0 + 1);
+    }
+  }
+  return out;
+}
+
+function boxMinMax2D(
+  src: Float32Array,
+  w: number,
+  h: number,
+  radius: number
+): { min: Float32Array; max: Float32Array } {
+  const minH = new Float32Array(w * h);
+  const maxH = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const off = y * w;
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(w - 1, x + radius);
+      let mn = Infinity;
+      let mx = -Infinity;
+      for (let xx = x0; xx <= x1; xx++) {
+        const v = src[off + xx];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+      }
+      minH[off + x] = mn;
+      maxH[off + x] = mx;
+    }
+  }
+  const minOut = new Float32Array(w * h);
+  const maxOut = new Float32Array(w * h);
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) {
+      const y0 = Math.max(0, y - radius);
+      const y1 = Math.min(h - 1, y + radius);
+      let mn = Infinity;
+      let mx = -Infinity;
+      for (let yy = y0; yy <= y1; yy++) {
+        const vMin = minH[yy * w + x];
+        const vMax = maxH[yy * w + x];
+        if (vMin < mn) mn = vMin;
+        if (vMax > mx) mx = vMax;
+      }
+      minOut[y * w + x] = mn;
+      maxOut[y * w + x] = mx;
+    }
+  }
+  return { min: minOut, max: maxOut };
+}
+
+/**
+ * Evaluates the trained 3-class Segmentation Neural Network (0=BG, 1=HUD/Numbers, 2=Weapon)
+ * across the image grid, returning softmax probabilities per pixel.
+ */
+function evaluateCutoutNeuralNet(
+  rgb: Uint8Array,
+  w: number,
+  h: number,
+  bgRows: Float32Array,
+  hasTileFrame: boolean
+): { pBg: Float32Array; pHud: Float32Array; pWeapon: Float32Array; distL2: Float32Array; lum: Float32Array } {
+  const n = w * h;
+  const distL2 = new Float32Array(n);
+  const maxAbs = new Float32Array(n);
+  const lum = new Float32Array(n);
+  const lumDiff = new Float32Array(n);
+  const sat = new Float32Array(n);
+  const diffR = new Float32Array(n);
+  const diffG = new Float32Array(n);
+  const diffB = new Float32Array(n);
+
+  for (let y = 0; y < h; y++) {
+    const br = bgRows[y * 3];
+    const bg = bgRows[y * 3 + 1];
+    const bb = bgRows[y * 3 + 2];
+    const bgL = (0.299 * br + 0.587 * bg + 0.114 * bb) / 255.0;
+
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const r = rgb[i * 3];
+      const g = rgb[i * 3 + 1];
+      const b = rgb[i * 3 + 2];
+
+      const dr = (r - br) / 255.0;
+      const dg = (g - bg) / 255.0;
+      const db = (b - bb) / 255.0;
+      diffR[i] = dr;
+      diffG[i] = dg;
+      diffB[i] = db;
+
+      distL2[i] = Math.sqrt(dr * dr + dg * dg + db * db);
+      maxAbs[i] = Math.max(Math.abs(dr), Math.abs(dg), Math.abs(db));
+
+      const l = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+      lum[i] = l;
+      lumDiff[i] = l - bgL;
+
+      const mx = Math.max(r, g, b);
+      const mn = Math.min(r, g, b);
+      sat[i] = mx > 1.0 ? (mx - mn) / mx : 0.0;
+    }
+  }
+
+  const distMean3 = boxMean2D(distL2, w, h, 1);
+  const distMean7 = boxMean2D(distL2, w, h, 3);
+  const satMean3 = boxMean2D(sat, w, h, 1);
+
+  const lumSq = new Float32Array(n);
+  for (let i = 0; i < n; i++) lumSq[i] = lum[i] * lum[i];
+  const lumMean5 = boxMean2D(lum, w, h, 2);
+  const lumSqMean5 = boxMean2D(lumSq, w, h, 2);
+  const { min: lumMin5, max: lumMax5 } = boxMinMax2D(lum, w, h, 2);
+
+  const { mean, scale, coefs, intercepts } = CUTOUT_MODEL;
+  const [w0, w1, w2] = coefs;
+  const [b0, b1, b2] = intercepts;
+  const h0Len = b0.length;
+  const h1Len = b1.length;
+
+  const pBg = new Float32Array(n);
+  const pHud = new Float32Array(n);
+  const pWeapon = new Float32Array(n);
+
+  const feat = new Float64Array(24);
+  const h0 = new Float64Array(h0Len);
+  const h1 = new Float64Array(h1Len);
+  const tileFlag = hasTileFrame ? 1.0 : 0.0;
+
+  for (let y = 0; y < h; y++) {
+    const ny = y / Math.max(h - 1, 1);
+    for (let x = 0; x < w; x++) {
+      const nx = x / Math.max(w - 1, 1);
+      const i = y * w + x;
+
+      const diagDist = Math.abs(nx - ny);
+      const antiDiag = (nx + ny) * 0.5;
+      const borderDist = Math.min(Math.min(nx, 1.0 - nx), Math.min(ny, 1.0 - ny));
+      const inTopHud = ny >= 0.06 && ny <= 0.32 && nx >= 0.22 && nx <= 0.86 ? 1.0 : 0.0;
+      const inBotHud = ny >= 0.70 && ny <= 0.93 && nx >= 0.12 && nx <= 0.88 ? 1.0 : 0.0;
+      const lumStd5 = Math.sqrt(Math.max(0.0, lumSqMean5[i] - lumMean5[i] * lumMean5[i]));
+      const strokeHalo = lumMin5[i] < 0.11 && lumMax5[i] > 0.62 ? 1.0 : 0.0;
+      const whiteGlyph = clamp((lum[i] - 0.55) * 2.2, 0.0, 1.0) * (1.0 - sat[i]);
+
+      feat[0] = nx;
+      feat[1] = ny;
+      feat[2] = diagDist;
+      feat[3] = antiDiag;
+      feat[4] = borderDist;
+      feat[5] = tileFlag;
+      feat[6] = inTopHud;
+      feat[7] = inBotHud;
+      feat[8] = rgb[i * 3] / 255.0;
+      feat[9] = rgb[i * 3 + 1] / 255.0;
+      feat[10] = rgb[i * 3 + 2] / 255.0;
+      feat[11] = sat[i];
+      feat[12] = satMean3[i];
+      feat[13] = diffR[i];
+      feat[14] = diffG[i];
+      feat[15] = diffB[i];
+      feat[16] = lumDiff[i];
+      feat[17] = distL2[i];
+      feat[18] = maxAbs[i];
+      feat[19] = distMean3[i];
+      feat[20] = distMean7[i];
+      feat[21] = lumStd5;
+      feat[22] = strokeHalo;
+      feat[23] = whiteGlyph;
+
+      for (let k = 0; k < 24; k++) {
+        feat[k] = (feat[k] - mean[k]) / (scale[k] || 1.0);
+      }
+
+      for (let j = 0; j < h0Len; j++) {
+        let s = b0[j];
+        for (let k = 0; k < 24; k++) s += feat[k] * w0[k][j];
+        h0[j] = s > 0 ? s : 0;
+      }
+
+      for (let j = 0; j < h1Len; j++) {
+        let s = b1[j];
+        for (let k = 0; k < h0Len; k++) s += h0[k] * w1[k][j];
+        h1[j] = s > 0 ? s : 0;
+      }
+
+      let z0 = b2[0];
+      let z1 = b2[1];
+      let z2 = b2[2];
+      for (let k = 0; k < h1Len; k++) {
+        const v = h1[k];
+        z0 += v * w2[k][0];
+        z1 += v * w2[k][1];
+        z2 += v * w2[k][2];
+      }
+      const m = Math.max(z0, z1, z2);
+      const e0 = Math.exp(z0 - m);
+      const e1 = Math.exp(z1 - m);
+      const e2 = Math.exp(z2 - m);
+      const sum = e0 + e1 + e2;
+      pBg[i] = e0 / sum;
+      pHud[i] = e1 / sum;
+      pWeapon[i] = e2 / sum;
+    }
+  }
+
+  return { pBg, pHud, pWeapon, distL2, lum };
+}
+
+function dilateBinary(mask: Uint8Array, w: number, h: number, radius: number): Uint8Array {
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - radius);
+    const y1 = Math.min(h - 1, y + radius);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(w - 1, x + radius);
+      let hit = 0;
+      for (let yy = y0; yy <= y1 && !hit; yy++) {
+        for (let xx = x0; xx <= x1; xx++) {
+          if (mask[yy * w + xx]) {
+            hit = 1;
+            break;
+          }
+        }
+      }
+      out[y * w + x] = hit;
+    }
+  }
+  return out;
+}
+
+function filterConnectedWeaponComponents(
+  fgMask: Uint8Array,
+  w: number,
+  h: number,
+  hasTileFrame: boolean
+): Uint8Array {
+  const visited = new Uint8Array(w * h);
+  const stack = new Int32Array(w * h);
+  interface CompInfo {
+    pixels: number[];
+    meanNx: number;
+    meanNy: number;
+    minNx: number;
+    maxNx: number;
+    minNy: number;
+    maxNy: number;
+    diagScore: number;
+  }
+  const comps: CompInfo[] = [];
+
+  for (let i = 0; i < w * h; i++) {
+    if (!fgMask[i] || visited[i]) continue;
+    visited[i] = 1;
+    let sp = 0;
+    stack[sp++] = i;
+    const pixels: number[] = [];
+    let sx = 0;
+    let sy = 0;
+    let minX = w;
+    let maxX = 0;
+    let minY = h;
+    let maxY = 0;
+
+    while (sp > 0) {
+      const cur = stack[--sp];
+      pixels.push(cur);
+      const cy = Math.trunc(cur / w);
+      const cx = cur % w;
+      sx += cx;
+      sy += cy;
+      if (cx < minX) minX = cx;
+      if (cx > maxX) maxX = cx;
+      if (cy < minY) minY = cy;
+      if (cy > maxY) maxY = cy;
+
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = cy + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = cx + dx;
+          if (nx < 0 || nx >= w) continue;
+          const ni = ny * w + nx;
+          if (fgMask[ni] && !visited[ni]) {
+            visited[ni] = 1;
+            stack[sp++] = ni;
+          }
+        }
+      }
+    }
+
+    if (pixels.length < Math.max(8, Math.trunc(w * h * 0.0008))) continue;
+    const meanNx = sx / pixels.length / Math.max(w - 1, 1);
+    const meanNy = sy / pixels.length / Math.max(h - 1, 1);
+    const minNx = minX / Math.max(w - 1, 1);
+    const maxNx = maxX / Math.max(w - 1, 1);
+    const minNy = minY / Math.max(h - 1, 1);
+    const maxNy = maxY / Math.max(h - 1, 1);
+
+    // Reject isolated HUD islands in top trait strip or bottom serial/price strip on in-game tiles
+    if (hasTileFrame) {
+      const isTopTraitIsland = maxNy < 0.34 && meanNx - meanNy > 0.09 && pixels.length < w * h * 0.09;
+      const isBottomTextIsland = minNy > 0.69 && pixels.length < w * h * 0.14;
+      if (isTopTraitIsland || isBottomTextIsland) continue;
+    }
+
+    const diagScore = pixels.length * (1.2 - Math.abs(meanNx - meanNy));
+    comps.push({ pixels, meanNx, meanNy, minNx, maxNx, minNy, maxNy, diagScore });
+  }
+
+  const out = new Uint8Array(w * h);
+  if (comps.length === 0) return out;
+
+  comps.sort((a, b) => b.diagScore - a.diagScore);
+  const primaryArea = comps[0].pixels.length;
+
+  for (const c of comps) {
+    // Keep main weapon body + legitimate dual-wield / floating blade sub-parts (>= 2.5% of main body and near diagonal)
+    if (c === comps[0] || (c.pixels.length >= primaryArea * 0.025 && Math.abs(c.meanNx - c.meanNy) < 0.38)) {
+      for (const p of c.pixels) out[p] = 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * Applies the learned 5x5 Super-Resolution Detail Kernel + edge-aware unsharp enhancement
+ * on the upscaled 384x384 RGBA weapon cutout without introducing edge halos.
+ */
+function applySuperResolutionSharpen(rgba: Uint8Array, w: number, h: number): Uint8Array {
+  const out = new Uint8Array(rgba);
+  const n = w * h;
+  const lum = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    lum[i] = (0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2]) / 255.0;
+  }
+
+  const blurLum = boxMean2D(lum, w, h, 1);
+  const k5 = CUTOUT_MODEL.srKernel5x5;
+
+  for (let y = 2; y < h - 2; y++) {
+    for (let x = 2; x < w - 2; x++) {
+      const i = y * w + x;
+      const a = rgba[i * 4 + 3];
+      if (a < 16) continue;
+
+      const centerL = lum[i];
+      let srDelta = 0.0;
+      for (let ky = -2; ky <= 2; ky++) {
+        const rowK = k5[ky + 2];
+        const yOff = (y + ky) * w;
+        for (let kx = -2; kx <= 2; kx++) {
+          srDelta += (lum[yOff + (x + kx)] - centerL) * rowK[kx + 2];
+        }
+      }
+
+      const unsharpFine = (centerL - blurLum[i]) * 0.95;
+      // Attenuate sharpening near semi-transparent silhouette boundary so outer contour stays silky-smooth
+      const edgeWeight = clamp((a - 36) / 190.0, 0.0, 1.0);
+      const boost = clamp((srDelta * 1.15 + unsharpFine) * edgeWeight, -0.22, 0.26) * 255.0;
+
+      // Preserve original RGB chromatic ratios (luminance-guided detail injection = sharper colors!)
+      const scaleRatio = centerL > 0.03 ? clamp((centerL + boost / 255.0) / centerL, 0.65, 1.45) : 1.0;
+      out[i * 4] = Math.round(clamp(rgba[i * 4] * 0.55 * scaleRatio + (rgba[i * 4] + boost) * 0.45, 0, 255));
+      out[i * 4 + 1] = Math.round(clamp(rgba[i * 4 + 1] * 0.55 * scaleRatio + (rgba[i * 4 + 1] + boost) * 0.45, 0, 255));
+      out[i * 4 + 2] = Math.round(clamp(rgba[i * 4 + 2] * 0.55 * scaleRatio + (rgba[i * 4 + 2] + boost) * 0.45, 0, 255));
+    }
+  }
+  return out;
+}
+
+/**
+ * Converts ANY weapon image (raw in-game inventory screenshot with numbers/traits/rarity border
+ * OR hsvalues.com black-box image) into a clean, background-free, upscaled & sharpened 384x384 transparent WebP/PNG.
+ */
+export async function convertWeaponImageToCleanCutout(
+  inputBuffer: Buffer,
+  format: "webp" | "png" = "webp"
+): Promise<Buffer> {
+  const meta = await sharp(inputBuffer).metadata();
+  if (!meta.width || !meta.height || meta.width < 24 || meta.height < 24) {
+    throw new Error("Weapon image is too small to process.");
+  }
+  if (meta.width > 4096 || meta.height > 4096) {
+    throw new Error("Weapon image exceeds 4096x4096 resolution limit.");
+  }
+
+  // If image already has true background transparency (>15% transparent pixels & corners transparent),
+  // skip BG removal and directly run auto-trim + 384x384 super-resolution upscaling & sharpening!
+  const { data: srcRgba, info: srcInfo } = await sharp(inputBuffer)
+    .ensureAlpha()
+    .toColorspace("srgb")
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const sw = srcInfo.width;
+  const sh = srcInfo.height;
+  let transCount = 0;
+  for (let i = 0; i < sw * sh; i++) {
+    if (srcRgba[i * 4 + 3] < 32) transCount++;
+  }
+  const cornersTransparent =
+    srcRgba[3] < 32 &&
+    srcRgba[(sw - 1) * 4 + 3] < 32 &&
+    srcRgba[(sh - 1) * sw * 4 + 3] < 32;
+
+  let cleanAlphaFull: Uint8Array;
+  let cleanRgbFull: Uint8Array;
+
+  if (cornersTransparent && transCount > sw * sh * 0.18) {
+    cleanRgbFull = new Uint8Array(sw * sh * 3);
+    cleanAlphaFull = new Uint8Array(sw * sh);
+    for (let i = 0; i < sw * sh; i++) {
+      cleanRgbFull[i * 3] = srcRgba[i * 4];
+      cleanRgbFull[i * 3 + 1] = srcRgba[i * 4 + 1];
+      cleanRgbFull[i * 3 + 2] = srcRgba[i * 4 + 2];
+      cleanAlphaFull[i] = srcRgba[i * 4 + 3];
+    }
+  } else {
+    // Run neural segmentation + HUD/border removal on WORK_GRID (160x160) for tile consistency,
+    // or native resolution up to 320x320 for high-res black-box renders
+    const gridW = sw > 240 ? Math.min(320, sw) : WORK_GRID;
+    const gridH = sh > 240 ? Math.min(320, sh) : WORK_GRID;
+
+    const { data: gridRawBuf, info: gridInfo } = await sharp(inputBuffer)
+      .resize(gridW, gridH, { fit: "fill", kernel: "lanczos3" })
+      .removeAlpha()
+      .toColorspace("srgb")
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    const gridCh = gridInfo.channels;
+    const gridRgb = new Uint8Array(gridW * gridH * 3);
+    for (let i = 0; i < gridW * gridH; i++) {
+      gridRgb[i * 3] = gridRawBuf[i * gridCh];
+      gridRgb[i * 3 + 1] = gridRawBuf[i * gridCh + 1];
+      gridRgb[i * 3 + 2] = gridRawBuf[i * gridCh + 2];
+    }
+    const { bgRows, frameMask, hasTileFrame } = estimateTileFrameAndRowBg(gridRgb, gridW, gridH);
+    const { pHud, pWeapon, distL2, lum } = evaluateCutoutNeuralNet(
+      gridRgb,
+      gridW,
+      gridH,
+      bgRows,
+      hasTileFrame
+    );
+
+    const hudMask = new Uint8Array(gridW * gridH);
+    if (hasTileFrame) {
+      const { min: lumMin3, max: lumMax5 } = boxMinMax2D(lum, gridW, gridH, 2);
+
+      // 1. Detect whether bottom HUD text (#16171 / $5.00M) actually exists on this tile
+      // by counting black-stroked high-contrast pixels in the bottom-left/center off-diagonal zone
+      let botTextSignals = 0;
+      let topTraitSignals = 0;
+      for (let y = 0; y < gridH; y++) {
+        const ny = y / Math.max(gridH - 1, 1);
+        for (let x = 0; x < gridW; x++) {
+          const nx = x / Math.max(gridW - 1, 1);
+          const i = y * gridW + x;
+          if (frameMask[i]) continue;
+          if (ny >= 0.73 && ny <= 0.91 && nx >= 0.18 && nx <= 0.70 && ny - nx > 0.06) {
+            if (lumMin3[i] < 0.095 && lumMax5[i] > 0.58) botTextSignals++;
+          }
+          if (ny >= 0.06 && ny <= 0.30 && nx >= 0.28 && nx <= 0.84 && nx - ny > 0.10) {
+            if (distL2[i] > 0.16) topTraitSignals++;
+          }
+        }
+      }
+      const hasBottomHudText = botTextSignals >= Math.max(8, Math.trunc(gridW * gridH * 0.002));
+      const hasTopTraits = topTraitSignals >= Math.max(10, Math.trunc(gridW * gridH * 0.0025));
+
+      // Build black text-outline proximity mask in bottom band (radius 3px) so only true black-stroked text is erased
+      const botBlackOutline = new Uint8Array(gridW * gridH);
+      if (hasBottomHudText) {
+        for (let y = Math.trunc(gridH * 0.70); y < Math.trunc(gridH * 0.94); y++) {
+          for (let x = Math.trunc(gridW * 0.14); x < Math.trunc(gridW * 0.90); x++) {
+            const i = y * gridW + x;
+            if (!frameMask[i] && lum[i] < 0.095) botBlackOutline[i] = 1;
+          }
+        }
+      }
+      const nearBotOutline = hasBottomHudText ? dilateBinary(botBlackOutline, gridW, gridH, 3) : botBlackOutline;
+
+      for (let y = 0; y < gridH; y++) {
+        const ny = y / Math.max(gridH - 1, 1);
+        for (let x = 0; x < gridW; x++) {
+          const nx = x / Math.max(gridW - 1, 1);
+          const i = y * gridW + x;
+          if (frameMask[i]) continue;
+
+          const r = gridRgb[i * 3];
+          const g = gridRgb[i * 3 + 1];
+          const b = gridRgb[i * 3 + 2];
+          const mx = Math.max(r, g, b);
+          const mn = Math.min(r, g, b);
+          const pxSat = mx > 1 ? (mx - mn) / mx : 0;
+
+          // Top trait icons + level digits (including grey fly-swatter handle at nx >= 0.24, ny <= 0.29)
+          if (hasTopTraits) {
+            const inTopTraitRegion =
+              (ny >= 0.04 && ny <= 0.33 && nx >= 0.23 && nx <= 0.88 && nx - ny > 0.065) ||
+              (ny >= 0.06 && ny <= 0.28 && nx >= 0.24 && nx <= 0.42 && nx - ny > 0.01 && pxSat < 0.32);
+            if (inTopTraitRegion && (pHud[i] > 0.20 || lum[i] < 0.14 || pxSat < 0.32)) {
+              hudMask[i] = 1;
+              continue;
+            }
+          }
+
+          // Bottom serial '#16171 2' or '$5.00M' (ONLY active when black-stroked bottom text actually exists!)
+          if (hasBottomHudText && ny >= 0.71 && ny <= 0.94 && nx >= 0.14 && nx <= 0.90) {
+            const isBlackStroke = lum[i] < 0.115;
+            const isWhiteOrGreenGlyph =
+              nearBotOutline[i] === 1 &&
+              ((pxSat < 0.24 && lum[i] > 0.36) || (g > r * 1.2 && g > b * 1.4 && lum[i] > 0.35));
+            const isOrangeStackDigit =
+              nearBotOutline[i] === 1 && ny >= 0.745 && nx >= 0.73 && r > g * 1.25 && lum[i] > 0.32;
+            const isOffDiagLeftText = ny >= 0.73 && nx <= 0.73 && ny - nx > 0.03 && nearBotOutline[i] === 1;
+
+            if (isBlackStroke || isWhiteOrGreenGlyph || isOrangeStackDigit || isOffDiagLeftText) {
+              hudMask[i] = 1;
+            }
+          }
+        }
+      }
+    }
+
+    // Slightly dilate HUD mask by 1px on work grid to erase anti-aliased black text outline fringes
+    const expandedHud = hasTileFrame ? dilateBinary(hudMask, gridW, gridH, 1) : hudMask;
+
+    // Exterior background flood-fill from borders + frameMask so interior dark gunmetal stays opaque!
+    const bgCandidate = new Uint8Array(gridW * gridH);
+    const bgDistThresh = hasTileFrame ? 0.095 : 0.068;
+    for (let i = 0; i < gridW * gridH; i++) {
+      if (frameMask[i] || expandedHud[i] || (distL2[i] < bgDistThresh && pWeapon[i] < 0.62)) {
+        bgCandidate[i] = 1;
+      }
+    }
+
+    const extBg = new Uint8Array(gridW * gridH);
+    const queue = new Int32Array(gridW * gridH);
+    let qHead = 0;
+    let qTail = 0;
+    for (let y = 0; y < gridH; y++) {
+      for (let x = 0; x < gridW; x++) {
+        const i = y * gridW + x;
+        const onEdge = x === 0 || x === gridW - 1 || y === 0 || y === gridH - 1 || frameMask[i] === 1;
+        if (onEdge && bgCandidate[i] && !extBg[i]) {
+          extBg[i] = 1;
+          queue[qTail++] = i;
+        }
+      }
+    }
+    while (qHead < qTail) {
+      const cur = queue[qHead++];
+      const cy = Math.trunc(cur / gridW);
+      const cx = cur % gridW;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = cy + dy;
+        if (ny < 0 || ny >= gridH) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = cx + dx;
+          if (nx < 0 || nx >= gridW) continue;
+          const ni = ny * gridW + nx;
+          if (bgCandidate[ni] && !extBg[ni]) {
+            extBg[ni] = 1;
+            queue[qTail++] = ni;
+          }
+        }
+      }
+    }
+
+    // Open genuine enclosed background holes (trigger guards / thumbhole stocks matching exact BG(y))
+    const rawFg = new Uint8Array(gridW * gridH);
+    const holeThresh = hasTileFrame ? 0.052 : 0.025;
+    for (let i = 0; i < gridW * gridH; i++) {
+      if (extBg[i] || frameMask[i] || expandedHud[i]) {
+        rawFg[i] = 0;
+      } else if (distL2[i] < holeThresh && pWeapon[i] < 0.32) {
+        rawFg[i] = 0;
+      } else {
+        rawFg[i] = 1;
+      }
+    }
+
+    const cleanGridFg = filterConnectedWeaponComponents(rawFg, gridW, gridH, hasTileFrame);
+
+    // Build smooth continuous alpha on grid (soft anti-aliased edge unmixing)
+    const gridAlpha = new Uint8Array(gridW * gridH);
+    for (let y = 0; y < gridH; y++) {
+      for (let x = 0; x < gridW; x++) {
+        const i = y * gridW + x;
+        if (!cleanGridFg[i]) {
+          gridAlpha[i] = 0;
+          continue;
+        }
+        // Check if on 1px boundary touching background
+        let touchesBg = false;
+        for (let dy = -1; dy <= 1 && !touchesBg; dy++) {
+          const ny = cyClamp(y + dy, gridH);
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = cyClamp(x + dx, gridW);
+            if (!cleanGridFg[ny * gridW + nx]) {
+              touchesBg = true;
+              break;
+            }
+          }
+        }
+        if (touchesBg) {
+          const ramp = clamp((distL2[i] - 0.035) / 0.16, 0.18, 1.0);
+          gridAlpha[i] = Math.round(ramp * 255);
+        } else {
+          gridAlpha[i] = 255;
+        }
+      }
+    }
+
+    // Upsample alpha mask smoothly to full source resolution (sw x sh) with bicubic + contour crispness curve
+    const { data: upsampledAlphaBuf, info: alphaInfo } = await sharp(Buffer.from(gridAlpha), {
+      raw: { width: gridW, height: gridH, channels: 1 }
+    })
+      .resize(sw, sh, { fit: "fill", kernel: "cubic" })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const alphaStride = alphaInfo.channels;
+
+    cleanAlphaFull = new Uint8Array(sw * sh);
+    cleanRgbFull = new Uint8Array(sw * sh * 3);
+
+    for (let y = 0; y < sh; y++) {
+      const gy = Math.min(gridH - 1, Math.round((y / Math.max(sh - 1, 1)) * (gridH - 1)));
+      const br = bgRows[gy * 3];
+      const bg = bgRows[gy * 3 + 1];
+      const bb = bgRows[gy * 3 + 2];
+
+      for (let x = 0; x < sw; x++) {
+        const i = y * sw + x;
+        const rawA = upsampledAlphaBuf[i * alphaStride] / 255.0;
+        // Smooth vector-like alpha contour curve: eliminates low-res stair-step jaggies
+        const crispA = clamp((rawA - 0.39) / 0.26, 0.0, 1.0);
+        const aByte = Math.round(crispA * 255);
+        cleanAlphaFull[i] = aByte;
+
+        if (aByte === 0) {
+          cleanRgbFull[i * 3] = 0;
+          cleanRgbFull[i * 3 + 1] = 0;
+          cleanRgbFull[i * 3 + 2] = 0;
+          continue;
+        }
+
+        const r = srcRgba[i * 4];
+        const g = srcRgba[i * 4 + 1];
+        const b = srcRgba[i * 4 + 2];
+
+        // Color decontamination on semi-transparent boundary pixels: removes brown/gold/red/black fringe!
+        if (crispA < 0.94) {
+          const denom = Math.max(crispA, 0.28);
+          cleanRgbFull[i * 3] = Math.round(clamp((r - (1.0 - crispA) * br) / denom, 0, 255));
+          cleanRgbFull[i * 3 + 1] = Math.round(clamp((g - (1.0 - crispA) * bg) / denom, 0, 255));
+          cleanRgbFull[i * 3 + 2] = Math.round(clamp((b - (1.0 - crispA) * bb) / denom, 0, 255));
+        } else {
+          cleanRgbFull[i * 3] = r;
+          cleanRgbFull[i * 3 + 1] = g;
+          cleanRgbFull[i * 3 + 2] = b;
+        }
+      }
+    }
+  }
+
+  // Tightly crop around non-transparent weapon bounding box
+  let minX = sw;
+  let maxX = -1;
+  let minY = sh;
+  let maxY = -1;
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      if (cleanAlphaFull[y * sw + x] > 18) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) {
+    throw new Error("Could not isolate a weapon silhouette from the uploaded image.");
+  }
+
+  const cropW = maxX - minX + 1;
+  const cropH = maxY - minY + 1;
+  const croppedRgba = new Uint8Array(cropW * cropH * 4);
+  for (let y = 0; y < cropH; y++) {
+    for (let x = 0; x < cropW; x++) {
+      const si = (minY + y) * sw + (minX + x);
+      const di = (y * cropW + x) * 4;
+      croppedRgba[di] = cleanRgbFull[si * 3];
+      croppedRgba[di + 1] = cleanRgbFull[si * 3 + 1];
+      croppedRgba[di + 2] = cleanRgbFull[si * 3 + 2];
+      croppedRgba[di + 3] = cleanAlphaFull[si];
+    }
+  }
+
+  // Upscale & center weapon inside a 384x384 HD transparent square with 6% breathing margin
+  const innerMax = Math.round(OUTPUT_SIZE * 0.88);
+  const scale = innerMax / Math.max(cropW, cropH, 1);
+  const fitW = Math.max(1, Math.round(cropW * scale));
+  const fitH = Math.max(1, Math.round(cropH * scale));
+
+  const upscaledCrop = await sharp(Buffer.from(croppedRgba), {
+    raw: { width: cropW, height: cropH, channels: 4 }
+  })
+    .resize(fitW, fitH, { kernel: "lanczos3" })
+    .raw()
+    .toBuffer();
+
+  const canvasRgba = new Uint8Array(OUTPUT_SIZE * OUTPUT_SIZE * 4);
+  const offX = Math.floor((OUTPUT_SIZE - fitW) / 2);
+  const offY = Math.floor((OUTPUT_SIZE - fitH) / 2);
+  for (let y = 0; y < fitH; y++) {
+    const srcStart = y * fitW * 4;
+    const dstStart = ((offY + y) * OUTPUT_SIZE + offX) * 4;
+    canvasRgba.set(upscaledCrop.subarray(srcStart, srcStart + fitW * 4), dstStart);
+  }
+
+  // Apply Learned 5x5 Super-Resolution Detail Kernel + Edge-Aware Unsharp Enhancement
+  const sharpenedRgba = applySuperResolutionSharpen(canvasRgba, OUTPUT_SIZE, OUTPUT_SIZE);
+
+  const pipeline = sharp(Buffer.from(sharpenedRgba), {
+    raw: { width: OUTPUT_SIZE, height: OUTPUT_SIZE, channels: 4 }
+  });
+
+  if (format === "png") {
+    return pipeline.png({ compressionLevel: 9 }).toBuffer();
+  }
+  return pipeline.webp({ quality: 92, alphaQuality: 96, effort: 5 }).toBuffer();
+}
+
+function cyClamp(v: number, lim: number): number {
+  return v < 0 ? 0 : v >= lim ? lim - 1 : v;
+}

@@ -43,7 +43,7 @@ import {
   saveCalibrationToCloud
 } from "@/lib/firebase";
 import { checkAdminSession, logoutAdminSession } from "@/lib/clientCrypto";
-import { safeJsonParse, sanitizeImageUrl, sanitizeTierColor } from "@/lib/safeUrl";
+import { resolveCleanWeaponImageSrc, safeJsonParse, sanitizeImageUrl, sanitizeTierColor } from "@/lib/safeUrl";
 
 type TabType = "dashboard" | "stat-rank" | "detail" | "compare" | "tierlist" | "settings";
 type SortByType = "score" | "ttk" | "dps" | "spread" | "name";
@@ -534,7 +534,7 @@ export default function HomePage() {
         const fm: "Auto" | "Semi" | "Burst" =
           item.fireMode === "Semi" || item.fireMode === "Burst" || item.fireMode === "Auto" ? item.fireMode : "Auto";
         const rawId = typeof item.id === "string" ? item.id.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 120) : "";
-        const safeImg = sanitizeImageUrl(item.imageUrl, false);
+        const safeImg = sanitizeImageUrl(item.imageUrl, true);
 
         const rawStats = item.stats && typeof item.stats === "object" && !Array.isArray(item.stats)
           ? (item.stats as Record<string, unknown>)
@@ -615,7 +615,8 @@ export default function HomePage() {
   };
 
   const backfillWeaponImages = (items: WeaponData[]) => {
-    const valid = items.filter((it) => it.name.trim().length >= 2);
+    // Preserve manually converted cutout images (data:image/...)
+    const valid = items.filter((it) => it.name.trim().length >= 2 && !it.imageUrl?.startsWith("data:image/"));
     if (valid.length === 0) return;
 
     fetch("/api/weapon-images/sync", {
@@ -718,7 +719,11 @@ export default function HomePage() {
               );
               if (isAdmin) saveWeaponToCloud(updatedItem).catch(() => {});
             }
-          } else if (item.imageUrl && item.imageUrl.includes("uepsjpdgejyqrnhysjkj.supabase.co")) {
+          } else if (
+            item.imageUrl &&
+            !item.imageUrl.startsWith("data:image/") &&
+            (item.imageUrl.includes("uepsjpdgejyqrnhysjkj.supabase.co") || item.imageUrl.startsWith("/api/weapon-cutout?u="))
+          ) {
             cleaned += 1;
             const cleanedItem = { ...item, imageUrl: undefined };
             setWeapons((prev) =>
@@ -2151,8 +2156,8 @@ export default function HomePage() {
                 {viewMode === "grid" && heroWeapon && (
                   <section className="hero-spotlight">
                     <div className={`hero-visual ${rarityFrameClass(heroWeapon)}`}>
-                      {heroWeapon.imageUrl ? (
-                        <img src={heroWeapon.imageUrl} alt={heroWeapon.name} crossOrigin="anonymous" />
+                      {resolveCleanWeaponImageSrc(heroWeapon.imageUrl) ? (
+                        <img src={resolveCleanWeaponImageSrc(heroWeapon.imageUrl)} alt={heroWeapon.name} crossOrigin="anonymous" />
                       ) : (
                         <span className="weapon-thumb-placeholder" style={{ fontSize: "1.6rem" }}>
                           {getInitials(heroWeapon.name)}
@@ -2306,8 +2311,8 @@ export default function HomePage() {
                         <article className="armory-card" key={w.id}>
                           <div className="armory-card-top">
                             <div className={`armory-thumb ${rarityFrameClass(w)}`}>
-                              {w.imageUrl ? (
-                                <img src={w.imageUrl} alt={w.name} crossOrigin="anonymous" />
+                              {resolveCleanWeaponImageSrc(w.imageUrl) ? (
+                                <img src={resolveCleanWeaponImageSrc(w.imageUrl)} alt={w.name} crossOrigin="anonymous" />
                               ) : (
                                 <span className="weapon-thumb-placeholder">{getInitials(w.name)}</span>
                               )}
@@ -2457,8 +2462,8 @@ export default function HomePage() {
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
                           <div className={`armory-thumb ${rarityFrameClass(w)}`} style={{ width: 44, height: 44 }}>
-                            {w.imageUrl ? (
-                              <img src={w.imageUrl} alt={w.name} crossOrigin="anonymous" />
+                            {resolveCleanWeaponImageSrc(w.imageUrl) ? (
+                              <img src={resolveCleanWeaponImageSrc(w.imageUrl)} alt={w.name} crossOrigin="anonymous" />
                             ) : (
                               <span className="weapon-thumb-placeholder" style={{ fontSize: "0.78rem" }}>{getInitials(w.name)}</span>
                             )}
@@ -2685,8 +2690,8 @@ export default function HomePage() {
 
               <section className="dossier-hero">
                 <div className={`dossier-visual ${rarityFrameClass(detailAnalyzed)}`}>
-                  {detailAnalyzed.imageUrl ? (
-                    <img src={detailAnalyzed.imageUrl} alt={detailAnalyzed.name} />
+                  {resolveCleanWeaponImageSrc(detailAnalyzed.imageUrl) ? (
+                    <img src={resolveCleanWeaponImageSrc(detailAnalyzed.imageUrl)} alt={detailAnalyzed.name} />
                   ) : (
                     <span className="weapon-thumb-placeholder" style={{ fontSize: "1.6rem" }}>
                       {getInitials(detailAnalyzed.name)}
@@ -3112,8 +3117,8 @@ export default function HomePage() {
                       <div className="cmp-verdict-hero">
                         <div className={`cmp-verdict-logo ${winWeapon ? rarityFrameClass(winWeapon) : ""}`}>
                           <span className={`logo-slot-num s${v.winnerSlot + 1}`}>{v.winnerSlot + 1}</span>
-                          {winWeapon?.imageUrl ? (
-                            <img src={winWeapon.imageUrl} alt={winWeapon.name} />
+                          {resolveCleanWeaponImageSrc(winWeapon?.imageUrl) ? (
+                            <img src={resolveCleanWeaponImageSrc(winWeapon?.imageUrl)} alt={winWeapon.name} />
                           ) : (
                             <span className="weapon-thumb-placeholder">
                               {getInitials(winWeapon?.name || "W")}
@@ -3391,8 +3396,8 @@ export default function HomePage() {
                                   <div className="cmp-th-weapon">
                                     <div className={`cmp-th-thumb ${rarityFrameClass(w)}`}>
                                       <span className={`logo-slot-num s${idx + 1}`}>{idx + 1}</span>
-                                      {w.imageUrl ? (
-                                        <img src={w.imageUrl} alt={w.name} />
+                                      {resolveCleanWeaponImageSrc(w.imageUrl) ? (
+                                        <img src={resolveCleanWeaponImageSrc(w.imageUrl)} alt={w.name} />
                                       ) : (
                                         <span className="weapon-thumb-placeholder" style={{ fontSize: "0.74rem" }}>
                                           {getInitials(w.name)}
@@ -3825,8 +3830,8 @@ export default function HomePage() {
                             }}
                             onMouseLeave={() => setHoveredTierCard(null)}
                           >
-                            {w.imageUrl ? (
-                              <img src={w.imageUrl} alt={w.name} />
+                            {resolveCleanWeaponImageSrc(w.imageUrl) ? (
+                              <img src={resolveCleanWeaponImageSrc(w.imageUrl)} alt={w.name} />
                             ) : (
                               <span className="weapon-thumb-placeholder">{getInitials(w.name)}</span>
                             )}
@@ -4061,8 +4066,8 @@ export default function HomePage() {
           >
             <div className="armory-card-top">
               <div className={`armory-thumb ${rarityFrameClass(w)}`}>
-                {w.imageUrl ? (
-                  <img src={w.imageUrl} alt={w.name} />
+                {resolveCleanWeaponImageSrc(w.imageUrl) ? (
+                  <img src={resolveCleanWeaponImageSrc(w.imageUrl)} alt={w.name} />
                 ) : (
                   <span className="weapon-thumb-placeholder">{getInitials(w.name)}</span>
                 )}
