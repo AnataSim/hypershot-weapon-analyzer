@@ -2307,28 +2307,6 @@ export default function HomePage() {
                           Obtainable: <strong style={{ color: "var(--ink-1)" }}>{heroWeapon.obtainable}</strong>
                         </div>
                       )}
-                      <div className="tag-row">
-                        {heroWeapon.limited && <span className="tag limited">Limited</span>}
-                        {heroWeapon.fireMode && <span className="tag">{heroWeapon.fireMode}</span>}
-                        {renderClassTags(heroWeapon)}
-                        {heroWeapon.event && <span className="tag">{heroWeapon.event}</span>}
-                        {heroWeapon.studAnalysis ? (
-                          <span className="stud-range-pill">
-                            {heroWeapon.studAnalysis.startStuds}-&gt;{heroWeapon.studAnalysis.endStuds}st ({heroWeapon.studAnalysis.minDamagePct}%) {heroWeapon.studAnalysis.rangeTier}
-                          </span>
-                        ) : (
-                          heroWeapon.hasFalloff && <span className="tag warn">has falloff</span>
-                        )}
-                        {heroWeapon.baseEval.ttkSim && (
-                          <span className="ttk-pill" title={ttkTitle(heroWeapon)}>
-                            <span className="ttk-icon"><HeadshotIcon size={20} /></span>
-                            <span className="ttk-pill-time">{heroWeapon.baseEval.ttkSim.ttkAvg}s</span>
-                            <span className={`stat-tier-text ${getTierInkClass(heroWeapon.baseEval.ttkSim.ttkTier)}`}>
-                              {heroWeapon.baseEval.ttkSim.ttkTier}
-                            </span>
-                          </span>
-                        )}
-                      </div>
 
                       <div className="hero-stats-strip">
                         {["dps", "body", "hs", "rps"].map((k) => {
@@ -2379,6 +2357,29 @@ export default function HomePage() {
                       </div>
 
                       {renderMiniSparkline(heroWeapon.spreadMetrics)}
+
+                      <div className="tag-row">
+                        {heroWeapon.limited && <span className="tag limited">Limited</span>}
+                        {heroWeapon.fireMode && <span className="tag">{heroWeapon.fireMode}</span>}
+                        {renderClassTags(heroWeapon)}
+                        {heroWeapon.event && <span className="tag">{heroWeapon.event}</span>}
+                        {heroWeapon.studAnalysis ? (
+                          <span className="stud-range-pill">
+                            {heroWeapon.studAnalysis.startStuds}-&gt;{heroWeapon.studAnalysis.endStuds}st ({heroWeapon.studAnalysis.minDamagePct}%) {heroWeapon.studAnalysis.rangeTier}
+                          </span>
+                        ) : (
+                          heroWeapon.hasFalloff && <span className="tag warn">has falloff</span>
+                        )}
+                        {heroWeapon.baseEval.ttkSim && (
+                          <span className="ttk-pill" title={ttkTitle(heroWeapon)}>
+                            <span className="ttk-icon"><HeadshotIcon size={20} /></span>
+                            <span className="ttk-pill-time">{heroWeapon.baseEval.ttkSim.ttkAvg}s</span>
+                            <span className={`stat-tier-text ${getTierInkClass(heroWeapon.baseEval.ttkSim.ttkTier)}`}>
+                              {heroWeapon.baseEval.ttkSim.ttkTier}
+                            </span>
+                          </span>
+                        )}
+                      </div>
 
                       <div className={`hero-actions ${isAdmin ? "is-admin" : ""}`}>
                         <button
@@ -2453,30 +2454,10 @@ export default function HomePage() {
                                 <span className="armory-rank-tag">#{rank}</span>
                               </div>
                               {w.obtainable && (
-                                <div className="muted" style={{ fontSize: "0.73rem", marginBottom: 4 }}>
+                                <div className="muted" style={{ fontSize: "0.73rem" }}>
                                   Obtainable: {w.obtainable}
                                 </div>
                               )}
-                              <div className="tag-row">
-                                {w.limited && <span className="tag limited">Limited</span>}
-                                {w.fireMode && <span className="tag">{w.fireMode}</span>}
-                                {renderClassTags(w)}
-                                {w.event && <span className="tag">{w.event}</span>}
-                                {w.studAnalysis && (
-                                  <span className="stud-range-pill">
-                                    {w.studAnalysis.startStuds}-&gt;{w.studAnalysis.endStuds}st ({w.studAnalysis.minDamagePct}%)
-                                  </span>
-                                )}
-                                {w.baseEval.ttkSim && (
-                                  <span className="ttk-pill" title={ttkTitle(w)}>
-                                    <span className="ttk-icon"><HeadshotIcon size={18} /></span>
-                                    <span className="ttk-pill-time">{w.baseEval.ttkSim.ttkAvg}s</span>
-                                    <span className={`stat-tier-text ${getTierInkClass(w.baseEval.ttkSim.ttkTier)}`}>
-                                      {w.baseEval.ttkSim.ttkTier}
-                                    </span>
-                                  </span>
-                                )}
-                              </div>
                             </div>
                           </div>
 
@@ -2528,6 +2509,26 @@ export default function HomePage() {
                           </div>
 
                           {renderMiniSparkline(w.spreadMetrics)}
+                          <div className="tag-row">
+                            {w.limited && <span className="tag limited">Limited</span>}
+                            {w.fireMode && <span className="tag">{w.fireMode}</span>}
+                            {renderClassTags(w)}
+                            {w.event && <span className="tag">{w.event}</span>}
+                            {w.studAnalysis && (
+                              <span className="stud-range-pill">
+                                {w.studAnalysis.startStuds}-&gt;{w.studAnalysis.endStuds}st ({w.studAnalysis.minDamagePct}%)
+                              </span>
+                            )}
+                            {w.baseEval.ttkSim && (
+                              <span className="ttk-pill" title={ttkTitle(w)}>
+                                <span className="ttk-icon"><HeadshotIcon size={18} /></span>
+                                <span className="ttk-pill-time">{w.baseEval.ttkSim.ttkAvg}s</span>
+                                <span className={`stat-tier-text ${getTierInkClass(w.baseEval.ttkSim.ttkTier)}`}>
+                                  {w.baseEval.ttkSim.ttkTier}
+                                </span>
+                              </span>
+                            )}
+                          </div>
                           {renderVampireBar(w.vampireHeal)}
 
                           <div className={`armory-card-actions-4 ${isAdmin ? "is-admin" : ""}`}>
@@ -4209,25 +4210,10 @@ export default function HomePage() {
                   {hoveredTierCard.rank > 0 && <span className="armory-rank-tag">#{hoveredTierCard.rank}</span>}
                 </div>
                 {w.obtainable && (
-                  <div className="muted" style={{ fontSize: "0.73rem", marginBottom: 4 }}>
+                  <div className="muted" style={{ fontSize: "0.73rem" }}>
                     Obtainable: {w.obtainable}
                   </div>
                 )}
-                <div className="tag-row">
-                  {w.limited && <span className="tag limited">Limited</span>}
-                  {w.fireMode && <span className="tag">{w.fireMode}</span>}
-                                {renderClassTags(w)}
-                  {w.event && <span className="tag">{w.event}</span>}
-                  {w.baseEval.ttkSim && (
-                    <span className="ttk-pill">
-                      <span className="ttk-icon"><HeadshotIcon size={18} /></span>
-                      <span className="ttk-pill-time">{w.baseEval.ttkSim.ttkAvg}s</span>
-                      <span className={`stat-tier-text ${getTierInkClass(w.baseEval.ttkSim.ttkTier)}`}>
-                        {w.baseEval.ttkSim.ttkTier}
-                      </span>
-                    </span>
-                  )}
-                </div>
               </div>
             </div>
 
@@ -4279,6 +4265,21 @@ export default function HomePage() {
             </div>
 
             {renderMiniSparkline(w.spreadMetrics)}
+            <div className="tag-row">
+              {w.limited && <span className="tag limited">Limited</span>}
+              {w.fireMode && <span className="tag">{w.fireMode}</span>}
+              {renderClassTags(w)}
+              {w.event && <span className="tag">{w.event}</span>}
+              {w.baseEval.ttkSim && (
+                <span className="ttk-pill">
+                  <span className="ttk-icon"><HeadshotIcon size={18} /></span>
+                  <span className="ttk-pill-time">{w.baseEval.ttkSim.ttkAvg}s</span>
+                  <span className={`stat-tier-text ${getTierInkClass(w.baseEval.ttkSim.ttkTier)}`}>
+                    {w.baseEval.ttkSim.ttkTier}
+                  </span>
+                </span>
+              )}
+            </div>
             {renderVampireBar(w.vampireHeal)}
           </div>
         );
