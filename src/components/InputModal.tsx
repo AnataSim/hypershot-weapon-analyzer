@@ -1099,8 +1099,8 @@ export function InputModal({
                         display: "inline-flex",
                         alignItems: "center",
                         padding: "6px 10px",
-                        borderRadius: "var(--r-sm)",
-                        border: "1px solid var(--line-1)",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--rule)",
                         fontSize: "0.76rem",
                         textDecoration: "none",
                         color: "var(--ink-1)"
