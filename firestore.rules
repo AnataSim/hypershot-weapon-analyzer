@@ -149,14 +149,14 @@ service cloud.firestore {
     }
 
     // Allows empty string '', HTTPS URLs (https://...), or safe root-relative paths (/...).
-    // Rejects http://, protocol-relative //, path traversal .., and HTML/CSS breakout characters.
+    // Uses a positive allowlist regex; rejects http://, protocol-relative //, path traversal ..,
+    // quotes, parens, angle brackets, backticks, backslashes, and whitespace.
     function isValidImageUrl(val) {
       return val is string &&
         val.size() <= 2048 &&
-        !val.matches('.*[\'"()<>\\\\`\\r\\n\\t].*') &&
         (val == '' ||
-          (val.size() >= 9 && val[0:8] == 'https://') ||
-          (val.size() >= 2 && val[0:1] == '/' && val[1:2] != '/' && !val.matches('.*\\.\\..*')));
+          val.matches('^https://[A-Za-z0-9._~:/?#@!$&*+,;=%-]+$') ||
+          (val.matches('^/[A-Za-z0-9._/-]+$') && val[1:2] != '/' && !val.matches('.*\\.\\..*')));
     }
 
     // Allows empty string '', HTTPS URLs, safe root-relative paths, or raster-only base64 data URIs
