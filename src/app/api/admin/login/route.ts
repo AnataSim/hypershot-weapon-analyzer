@@ -168,7 +168,11 @@ export async function POST(req: Request) {
     ]);
 
     const res = NextResponse.json(
-      { isAdmin: true, channelSecretB64: session.channelSecretB64 },
+      {
+        isAdmin: true,
+        channelSecretB64: session.channelSecretB64,
+        expiresAt: session.exp * 1000
+      },
       { status: 200, headers: SECURITY_HEADERS }
     );
     for (const c of buildSessionCookieHeaders(req, cookieValue, SESSION_TTL_SECONDS)) {

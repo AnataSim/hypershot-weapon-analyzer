@@ -108,31 +108,47 @@ async function signRequestHmac(
   return bytesToHex(new Uint8Array(sigBuf));
 }
 
-export async function checkAdminSession(): Promise<{ isAdmin: boolean }> {
-  try {
-    const res = await fetch("/api/admin/session", {
-      method: "GET",
-      credentials: "same-origin",
-      cache: "no-store",
-      headers: {
-        "X-HS-Requested-With": CUSTOM_SECURITY_HEADER
+export async function checkAdminSession(): Promise<{ isAdmin: boolean; expiresAt?: number }> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch("/api/admin/session", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          "X-HS-Requested-With": CUSTOM_SECURITY_HEADER
+        }
+      });
+      if (res.status === 503 && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
       }
-    });
-    if (!res.ok) {
+      if (!res.ok) {
+        activeChannelSecretBytes = null;
+        return { isAdmin: false };
+      }
+      const data = (await res.json()) as {
+        isAdmin?: boolean;
+        channelSecretB64?: string;
+        expiresAt?: number;
+      };
+      if (data.isAdmin && data.channelSecretB64) {
+        activeChannelSecretBytes = base64ToBytes(data.channelSecretB64);
+        return { isAdmin: true, expiresAt: data.expiresAt };
+      }
+      activeChannelSecretBytes = null;
+      return { isAdmin: false };
+    } catch {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
       activeChannelSecretBytes = null;
       return { isAdmin: false };
     }
-    const data = (await res.json()) as { isAdmin?: boolean; channelSecretB64?: string };
-    if (data.isAdmin && data.channelSecretB64) {
-      activeChannelSecretBytes = base64ToBytes(data.channelSecretB64);
-      return { isAdmin: true };
-    }
-    activeChannelSecretBytes = null;
-    return { isAdmin: false };
-  } catch {
-    activeChannelSecretBytes = null;
-    return { isAdmin: false };
   }
+  activeChannelSecretBytes = null;
+  return { isAdmin: false };
 }
 
 export async function loginWithAdminCode(code: string): Promise<{ isAdmin: boolean; error?: string }> {

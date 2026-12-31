@@ -124,6 +124,7 @@ interface AnalyzedWeapon extends WeaponData {
 }
 
 const STORAGE_KEY = "hypershot_weapon_analyzer_v1";
+const ADMIN_REMEMBER_KEY = "hs_admin_remembered_until";
 const THRESHOLD_VERSION = 6;
 const WEAPONS_RESET_VERSION = 2;
 
@@ -171,6 +172,7 @@ export default function HomePage() {
   const [balanceWeapon, setBalanceWeapon] = useState<WeaponData | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [cloudReady, setCloudReady] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -219,7 +221,21 @@ export default function HomePage() {
   useEffect(() => {
     let alive = true;
     checkAdminSession().then((res) => {
-      if (alive) setIsAdmin(res.isAdmin);
+      if (!alive) return;
+      setIsAdmin(res.isAdmin);
+      try {
+        if (res.isAdmin) {
+          localStorage.setItem(
+            ADMIN_REMEMBER_KEY,
+            String(res.expiresAt || Date.now() + 30 * 24 * 60 * 60 * 1000)
+          );
+        } else if (localStorage.getItem(ADMIN_REMEMBER_KEY)) {
+          localStorage.removeItem(ADMIN_REMEMBER_KEY);
+          showToast("Remembered Admin session ended. Sign in with a new 16-char code to edit.", "info");
+        }
+      } catch {
+        // ignore storage errors
+      }
     });
 
     const unsubWeapons = subscribeWeapons(
@@ -271,6 +287,16 @@ export default function HomePage() {
       unsubCal();
     };
   }, []);
+
+  useEffect(() => {
+    if (!modalOpen && !balanceWeapon && !templateModalOpen) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [modalOpen, balanceWeapon, templateModalOpen]);
 
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
@@ -836,6 +862,12 @@ export default function HomePage() {
     try {
       await logoutAdminSession();
       setIsAdmin(false);
+      setConfirmSignOut(false);
+      try {
+        localStorage.removeItem(ADMIN_REMEMBER_KEY);
+      } catch {
+        // ignore
+      }
       showToast("Signed out. Switched to Visitor view-only mode.", "info");
     } catch (err: unknown) {
       showToast(`Sign-out failed: ${err instanceof Error ? err.message : String(err)}`, "err");
@@ -1788,10 +1820,44 @@ export default function HomePage() {
             </div>
             {isAdmin ? (
               <>
-                <div className="rail-account-email">AES-256-GCM + HMAC active</div>
-                <button type="button" className="ghost" style={{ width: "100%" }} onClick={handleAdminSignOut} disabled={authBusy}>
-                  {authBusy ? "Signing out..." : "Sign Out"}
-                </button>
+                <div className="rail-account-email">Remembered (30d) · AES-256-GCM</div>
+                {confirmSignOut ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div className="muted" style={{ fontSize: "0.72rem" }}>
+                      Sign out? One-time codes cannot be reused.
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="ghost"
+                        style={{ flex: 1 }}
+                        onClick={() => setConfirmSignOut(false)}
+                        disabled={authBusy}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        style={{ flex: 1 }}
+                        onClick={handleAdminSignOut}
+                        disabled={authBusy}
+                      >
+                        {authBusy ? "..." : "Confirm"}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="ghost"
+                    style={{ width: "100%" }}
+                    onClick={() => setConfirmSignOut(true)}
+                    disabled={authBusy}
+                  >
+                    Sign Out
+                  </button>
+                )}
               </>
             ) : (
               <button type="button" className="ghost" style={{ width: "100%" }} onClick={handleAdminSignIn}>

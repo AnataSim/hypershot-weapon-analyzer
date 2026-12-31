@@ -35,7 +35,11 @@ export async function GET(req: Request) {
   }
 
   return NextResponse.json(
-    { isAdmin: true, channelSecretB64: parsed.session.channelSecretB64 },
+    {
+      isAdmin: true,
+      channelSecretB64: parsed.session.channelSecretB64,
+      expiresAt: parsed.session.exp * 1000
+    },
     { status: 200, headers: SECURITY_HEADERS }
   );
 }

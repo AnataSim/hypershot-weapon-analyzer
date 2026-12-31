@@ -509,18 +509,22 @@ export function readAdminSessionFromRequest(req: Request): {
 
 export function buildSessionCookieHeaders(req: Request, value: string, maxAgeSec: number): string[] {
   const https = isHttpsRequest(req);
+  const expiresStr =
+    maxAgeSec > 0
+      ? new Date(Date.now() + maxAgeSec * 1000).toUTCString()
+      : "Thu, 01 Jan 1970 00:00:00 GMT";
   if (https) {
     // __Host- prefix enforces Secure + Path=/ + no Domain attribute (blocks subdomain cookie injection)
-    const primary = `${PROD_SESSION_COOKIE}=${encodeURIComponent(value)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`;
+    const primary = `${PROD_SESSION_COOKIE}=${encodeURIComponent(value)}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}; Expires=${expiresStr}`;
     if (maxAgeSec === 0) {
       return [
         primary,
-        `${DEV_SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`
+        `${DEV_SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0; Expires=${expiresStr}`
       ];
     }
     return [primary];
   }
-  return [`${DEV_SESSION_COOKIE}=${encodeURIComponent(value)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`];
+  return [`${DEV_SESSION_COOKIE}=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}; Expires=${expiresStr}`];
 }
 
 export const SECURITY_HEADERS: Record<string, string> = {
