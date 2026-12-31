@@ -693,11 +693,24 @@ export async function convertWeaponImageToCleanCutout(
     );
 
     const hudMask = new Uint8Array(gridW * gridH);
+    const centerQuestionMask = new Uint8Array(gridW * gridH);
     if (hasTileFrame) {
       const { min: lumMin3, max: lumMax5 } = boxMinMax2D(lum, gridW, gridH, 2);
 
-      // 1. Detect whether bottom HUD text (#16171 / $5.00M) actually exists on this tile
-      // by counting black-stroked high-contrast pixels in the bottom-left/center off-diagonal zone
+      // Measure overall tile brightness to detect darkened/locked weapon tiles
+      let tileLumSum = 0;
+      let tileLumCount = 0;
+      for (let i = 0; i < gridW * gridH; i++) {
+        if (!frameMask[i]) {
+          tileLumSum += lum[i];
+          tileLumCount++;
+        }
+      }
+      const tileMeanLum = tileLumCount > 0 ? tileLumSum / tileLumCount : 0.4;
+      const isDarkLockedTile = tileMeanLum < 0.30;
+
+      // 1. Detect whether bottom HUD text (#16171 / $38,989 / $5.00M) exists on this tile
+      // by counting black-stroked high-contrast pixels in the lower HUD band
       let botTextSignals = 0;
       let topTraitSignals = 0;
       for (let y = 0; y < gridH; y++) {
@@ -706,29 +719,94 @@ export async function convertWeaponImageToCleanCutout(
           const nx = x / Math.max(gridW - 1, 1);
           const i = y * gridW + x;
           if (frameMask[i]) continue;
-          if (ny >= 0.73 && ny <= 0.91 && nx >= 0.18 && nx <= 0.70 && ny - nx > 0.06) {
-            if (lumMin3[i] < 0.095 && lumMax5[i] > 0.58) botTextSignals++;
+          if (ny >= 0.67 && ny <= 0.92 && nx >= 0.10 && nx <= 0.90) {
+            if (lumMin3[i] < 0.115 && lumMax5[i] > 0.50) botTextSignals++;
           }
           if (ny >= 0.06 && ny <= 0.30 && nx >= 0.28 && nx <= 0.84 && nx - ny > 0.10) {
             if (distL2[i] > 0.16) topTraitSignals++;
           }
         }
       }
-      const hasBottomHudText = botTextSignals >= Math.max(8, Math.trunc(gridW * gridH * 0.002));
+      const hasBottomHudText = botTextSignals >= Math.max(8, Math.trunc(gridW * gridH * 0.0018));
       const hasTopTraits = topTraitSignals >= Math.max(10, Math.trunc(gridW * gridH * 0.0025));
 
-      // Build black text-outline proximity mask in bottom band (radius 3px) so only true black-stroked text is erased
+      // Build black text-outline proximity mask in bottom band (radius 3px) so only true black-stroked text/numbers are erased
       const botBlackOutline = new Uint8Array(gridW * gridH);
       if (hasBottomHudText) {
-        for (let y = Math.trunc(gridH * 0.70); y < Math.trunc(gridH * 0.94); y++) {
-          for (let x = Math.trunc(gridW * 0.14); x < Math.trunc(gridW * 0.90); x++) {
+        for (let y = Math.trunc(gridH * 0.65); y < Math.trunc(gridH * 0.95); y++) {
+          for (let x = Math.trunc(gridW * 0.08); x < Math.trunc(gridW * 0.92); x++) {
             const i = y * gridW + x;
-            if (!frameMask[i] && lum[i] < 0.095) botBlackOutline[i] = 1;
+            if (!frameMask[i] && lum[i] < 0.125) botBlackOutline[i] = 1;
           }
         }
       }
       const nearBotOutline = hasBottomHudText ? dilateBinary(botBlackOutline, gridW, gridH, 3) : botBlackOutline;
 
+      // Detect centered '?' overlay on locked weapon tiles (bright low-saturation glyph in center)
+      if (isDarkLockedTile) {
+        const qCand = new Uint8Array(gridW * gridH);
+        for (let y = Math.trunc(gridH * 0.22); y <= Math.trunc(gridH * 0.68); y++) {
+          for (let x = Math.trunc(gridW * 0.30); x <= Math.trunc(gridW * 0.70); x++) {
+            const i = y * gridW + x;
+            if (frameMask[i]) continue;
+            const r = gridRgb[i * 3];
+            const g = gridRgb[i * 3 + 1];
+            const b = gridRgb[i * 3 + 2];
+            const mx = Math.max(r, g, b);
+            const mn = Math.min(r, g, b);
+            const pxSat = mx > 1 ? (mx - mn) / mx : 0;
+            if (lum[i] > 0.78 && pxSat < 0.15) {
+              qCand[i] = 1;
+            }
+          }
+        }
+        const qVis = new Uint8Array(gridW * gridH);
+        const qStack = new Int32Array(gridW * gridH);
+        for (let i = 0; i < gridW * gridH; i++) {
+          if (!qCand[i] || qVis[i]) continue;
+          qVis[i] = 1;
+          let sp = 0;
+          qStack[sp++] = i;
+          const comp: number[] = [];
+          let sx = 0;
+          let sy = 0;
+          while (sp > 0) {
+            const cur = qStack[--sp];
+            comp.push(cur);
+            sx += cur % gridW;
+            sy += Math.trunc(cur / gridW);
+            const cy = Math.trunc(cur / gridW);
+            const cx = cur % gridW;
+            for (let dy = -1; dy <= 1; dy++) {
+              const ny = cy + dy;
+              if (ny < 0 || ny >= gridH) continue;
+              for (let dx = -1; dx <= 1; dx++) {
+                if (dx === 0 && dy === 0) continue;
+                const nx = cx + dx;
+                if (nx < 0 || nx >= gridW) continue;
+                const ni = ny * gridW + nx;
+                if (qCand[ni] && !qVis[ni]) {
+                  qVis[ni] = 1;
+                  qStack[sp++] = ni;
+                }
+              }
+            }
+          }
+          const mNx = sx / comp.length / Math.max(gridW - 1, 1);
+          const mNy = sy / comp.length / Math.max(gridH - 1, 1);
+          // '?' main hook or bottom dot sits near horizontal center (0.38..0.62) and vertical center (0.28..0.64)
+          if (
+            comp.length >= 6 &&
+            comp.length <= gridW * gridH * 0.12 &&
+            mNx >= 0.36 &&
+            mNx <= 0.64 &&
+            mNy >= 0.25 &&
+            mNy <= 0.66
+          ) {
+            for (const p of comp) centerQuestionMask[p] = 1;
+          }
+        }
+      }
       for (let y = 0; y < gridH; y++) {
         const ny = y / Math.max(gridH - 1, 1);
         for (let x = 0; x < gridW; x++) {
@@ -754,17 +832,17 @@ export async function convertWeaponImageToCleanCutout(
             }
           }
 
-          // Bottom serial '#16171 2' or '$5.00M' (ONLY active when black-stroked bottom text actually exists!)
-          if (hasBottomHudText && ny >= 0.71 && ny <= 0.94 && nx >= 0.14 && nx <= 0.90) {
-            const isBlackStroke = lum[i] < 0.115;
+          // Bottom serial '#16171 2' or price '$38,989' / '$38,966' / '$5.00M' (only when black-stroked bottom text exists)
+          if (hasBottomHudText && ny >= 0.66 && ny <= 0.94 && nx >= 0.08 && nx <= 0.92) {
+            const isBlackStroke = lum[i] < 0.125;
             const isWhiteOrGreenGlyph =
               nearBotOutline[i] === 1 &&
-              ((pxSat < 0.24 && lum[i] > 0.36) || (g > r * 1.2 && g > b * 1.4 && lum[i] > 0.35));
-            const isOrangeStackDigit =
-              nearBotOutline[i] === 1 && ny >= 0.745 && nx >= 0.73 && r > g * 1.25 && lum[i] > 0.32;
-            const isOffDiagLeftText = ny >= 0.73 && nx <= 0.73 && ny - nx > 0.03 && nearBotOutline[i] === 1;
+              ((pxSat < 0.28 && lum[i] > 0.34) || (g > r * 1.10 && g > b * 1.25 && lum[i] > 0.30));
+            const isOrangeOrGoldDigit =
+              nearBotOutline[i] === 1 && ny >= 0.72 && r > g * 1.18 && r > b * 1.4 && lum[i] > 0.30;
+            const isOffDiagLeftText = ny >= 0.72 && nx <= 0.73 && ny - nx > 0.03 && nearBotOutline[i] === 1;
 
-            if (isBlackStroke || isWhiteOrGreenGlyph || isOrangeStackDigit || isOffDiagLeftText) {
+            if (isBlackStroke || isWhiteOrGreenGlyph || isOrangeOrGoldDigit || isOffDiagLeftText) {
               hudMask[i] = 1;
             }
           }
@@ -833,7 +911,28 @@ export async function convertWeaponImageToCleanCutout(
 
     const cleanGridFg = filterConnectedWeaponComponents(rawFg, gridW, gridH, hasTileFrame);
 
-    // Build smooth continuous alpha on grid (soft anti-aliased edge unmixing)
+    // Only inpaint centered '?' glyph pixels that sit inside the weapon body;
+    // bottom/top HUD numbers & prices ($38,989, #16171, 1 2 1) are cleanly erased to transparent
+    const inpaintGridMask = new Uint8Array(gridW * gridH);
+    for (let y = 0; y < gridH; y++) {
+      for (let x = 0; x < gridW; x++) {
+        const i = y * gridW + x;
+        if (!centerQuestionMask[i]) continue;
+        let fgNear = 0;
+        for (let dy = -3; dy <= 3; dy++) {
+          const ny = cyClamp(y + dy, gridH);
+          for (let dx = -3; dx <= 3; dx++) {
+            const nx = cyClamp(x + dx, gridW);
+            if (cleanGridFg[ny * gridW + nx]) fgNear++;
+          }
+        }
+        if (fgNear >= 10) {
+          cleanGridFg[i] = 1;
+          inpaintGridMask[i] = 1;
+        }
+      }
+    }
+
     const gridAlpha = new Uint8Array(gridW * gridH);
     for (let y = 0; y < gridH; y++) {
       for (let x = 0; x < gridW; x++) {
@@ -913,6 +1012,64 @@ export async function convertWeaponImageToCleanCutout(
         }
       }
     }
+    // Upsample inpaint mask to full resolution and fill any occluded weapon pixels (e.g., '?' or overlapping '$')
+    // from nearest clean weapon pixels so no holes or white glyphs remain
+    let hasInpaint = false;
+    for (let i = 0; i < gridW * gridH; i++) {
+      if (inpaintGridMask[i]) {
+        hasInpaint = true;
+        break;
+      }
+    }
+    if (hasInpaint) {
+      const fullInpaint = new Uint8Array(sw * sh);
+      for (let y = 0; y < sh; y++) {
+        const gy = Math.min(gridH - 1, Math.round((y / Math.max(sh - 1, 1)) * (gridH - 1)));
+        for (let x = 0; x < sw; x++) {
+          const gx = Math.min(gridW - 1, Math.round((x / Math.max(sw - 1, 1)) * (gridW - 1)));
+          if (inpaintGridMask[gy * gridW + gx]) fullInpaint[y * sw + x] = 1;
+        }
+      }
+      // Multi-pass iterative neighbor diffusion from clean weapon pixels into occluded spots
+      const srcCopy = new Uint8Array(cleanRgbFull);
+      for (let pass = 0; pass < 14; pass++) {
+        let changed = 0;
+        for (let y = 1; y < sh - 1; y++) {
+          for (let x = 1; x < sw - 1; x++) {
+            const i = y * sw + x;
+            if (!fullInpaint[i]) continue;
+            let sr = 0;
+            let sg = 0;
+            let sb = 0;
+            let cnt = 0;
+            for (let dy = -2; dy <= 2; dy++) {
+              const yy = cyClamp(y + dy, sh);
+              for (let dx = -2; dx <= 2; dx++) {
+                const xx = cyClamp(x + dx, sw);
+                const ni = yy * sw + xx;
+                if (!fullInpaint[ni] && cleanAlphaFull[ni] > 140) {
+                  sr += srcCopy[ni * 3];
+                  sg += srcCopy[ni * 3 + 1];
+                  sb += srcCopy[ni * 3 + 2];
+                  cnt++;
+                }
+              }
+            }
+            if (cnt > 0) {
+              cleanRgbFull[i * 3] = Math.round(sr / cnt);
+              cleanRgbFull[i * 3 + 1] = Math.round(sg / cnt);
+              cleanRgbFull[i * 3 + 2] = Math.round(sb / cnt);
+              srcCopy[i * 3] = cleanRgbFull[i * 3];
+              srcCopy[i * 3 + 1] = cleanRgbFull[i * 3 + 1];
+              srcCopy[i * 3 + 2] = cleanRgbFull[i * 3 + 2];
+              fullInpaint[i] = 0;
+              changed++;
+            }
+          }
+        }
+        if (changed === 0) break;
+      }
+    }
   }
 
   // Tightly crop around non-transparent weapon bounding box
@@ -971,6 +1128,9 @@ export async function convertWeaponImageToCleanCutout(
     canvasRgba.set(upscaledCrop.subarray(srcStart, srcStart + fitW * 4), dstStart);
   }
 
+  // Auto-brighten darkened/locked weapons (e.g. dimmed locked inventory tiles) while preserving highlights & hue
+  brightenDarkWeaponIfNeeded(canvasRgba, OUTPUT_SIZE, OUTPUT_SIZE);
+
   // Apply Learned 5x5 Super-Resolution Detail Kernel + Edge-Aware Unsharp Enhancement
   const sharpenedRgba = applySuperResolutionSharpen(canvasRgba, OUTPUT_SIZE, OUTPUT_SIZE);
 
@@ -986,4 +1146,49 @@ export async function convertWeaponImageToCleanCutout(
 
 function cyClamp(v: number, lim: number): number {
   return v < 0 ? 0 : v >= lim ? lim - 1 : v;
+}
+
+/**
+ * Detects whether the extracted weapon sprite is dimmed/darkened (e.g. from a locked in-game slot)
+ * and applies a smooth, hue-preserving gamma + shadow lift so details are clear without clipping highlights.
+ */
+function brightenDarkWeaponIfNeeded(rgba: Uint8Array, w: number, h: number): void {
+  const lums: number[] = [];
+  for (let i = 0; i < w * h; i++) {
+    if (rgba[i * 4 + 3] > 140) {
+      const l = (0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2]) / 255.0;
+      lums.push(l);
+    }
+  }
+  if (lums.length < 32) return;
+  lums.sort((a, b) => a - b);
+  const medianLum = lums[Math.trunc(lums.length * 0.5)];
+  const p85Lum = lums[Math.trunc(lums.length * 0.85)];
+
+  // Leave normally lit weapons untouched; lift darkened/locked weapons smoothly
+  if (medianLum >= 0.28 || p85Lum >= 0.54) return;
+
+  const darkness = clamp((0.30 - medianLum) / 0.20, 0.0, 1.0);
+  const gamma = 1.0 - 0.42 * darkness;
+  const shadowLift = 0.06 * darkness;
+  const vibrance = 1.0 + 0.14 * darkness;
+
+  for (let i = 0; i < w * h; i++) {
+    if (rgba[i * 4 + 3] < 12) continue;
+    const r = rgba[i * 4] / 255.0;
+    const g = rgba[i * 4 + 1] / 255.0;
+    const b = rgba[i * 4 + 2] / 255.0;
+    const l = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (l <= 0.001) continue;
+
+    const newL = clamp(Math.pow(l, gamma) + shadowLift * (1.0 - l) * (1.0 - l), 0.0, 1.0);
+    const scale = newL / l;
+    const nr = r * scale;
+    const ng = g * scale;
+    const nb = b * scale;
+
+    rgba[i * 4] = Math.round(clamp((newL + (nr - newL) * vibrance) * 255.0, 0, 255));
+    rgba[i * 4 + 1] = Math.round(clamp((newL + (ng - newL) * vibrance) * 255.0, 0, 255));
+    rgba[i * 4 + 2] = Math.round(clamp((newL + (nb - newL) * vibrance) * 255.0, 0, 255));
+  }
 }
