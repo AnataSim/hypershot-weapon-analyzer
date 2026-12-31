@@ -862,10 +862,10 @@ export function InputModal({
                 </div>
               )}
 
-              <div className="field-group">
-                <label>Fire Mode</label>
-                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: 8, alignItems: "stretch" }}>
-                  <div className="mode-cards" role="group" aria-label="Select Fire Mode">
+                    <div className="field-group">
+                      <label>Fire Mode</label>
+                      <div className="firemode-gate-row">
+                        <div className="mode-cards" role="group" aria-label="Select Fire Mode">
                     {(
                       [
                         ["Auto", "Hold trigger, steady rhythm"],
@@ -997,7 +997,7 @@ export function InputModal({
               <div className="grid-2">
                 <div className="field-group">
                   <label>Weapon name</label>
-                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  <div className="weapon-name-input-row">
                     <input
                       type="text"
                       value={name}

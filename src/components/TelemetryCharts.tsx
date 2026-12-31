@@ -102,6 +102,7 @@ export function WeaponRadarChart({
                   className={isHover ? "radar-label active" : "radar-label"}
                   onMouseEnter={() => setHoveredAxis(i)}
                   onMouseLeave={() => setHoveredAxis(null)}
+                  onClick={() => setHoveredAxis((cur) => (cur === i ? null : i))}
                 >
                   {(STAT_LABELS as Record<string, string>)[axis]}
                 </text>
@@ -139,6 +140,7 @@ export function WeaponRadarChart({
                     className="radar-vertex"
                     onMouseEnter={() => setHoveredAxis(i)}
                     onMouseLeave={() => setHoveredAxis(null)}
+                    onClick={() => setHoveredAxis((cur) => (cur === i ? null : i))}
                   />
                 ))}
               </g>
@@ -170,7 +172,7 @@ export function WeaponRadarChart({
               </div>
             </>
           ) : (
-            <span className="muted">Hover any vertex or axis label to inspect stat scores.</span>
+            <span className="muted">Tap or hover any vertex or axis label to inspect stat scores.</span>
           )}
         </div>
       </div>
@@ -256,6 +258,7 @@ export function CompareSpreadLineChart({ weapons }: { weapons: ChartWeaponItem[]
                 height={plotH}
                 fill="transparent"
                 onMouseEnter={() => setHoverShot(i)}
+                onClick={() => setHoverShot((cur) => (cur === i ? null : i))}
               />
             </g>
           );
@@ -322,7 +325,7 @@ export function CompareSpreadLineChart({ weapons }: { weapons: ChartWeaponItem[]
             </div>
           </>
         ) : (
-          <span className="muted">Move cursor across the chart (Bars 1 to 10) to compare per-shot spread.</span>
+          <span className="muted">Tap or move across the chart (Bars 1 to 10) to compare per-shot spread.</span>
         )}
       </div>
     </div>
@@ -456,6 +459,7 @@ export function StudFalloffCompareChart({
                 height={plotH}
                 fill="transparent"
                 onMouseEnter={() => setHoverIdx(i)}
+                onClick={() => setHoverIdx((cur) => (cur === i ? null : i))}
               />
             </g>
           );
@@ -537,7 +541,7 @@ export function StudFalloffCompareChart({
         ) : (
           <span className="muted">
             {studComparison.crossoverNote ||
-              "Hover across 0 to 150 studs to inspect effective DPS, retained damage %, and 200 HP TTK drop-off."}
+              "Tap or hover across 0 to 150 studs to inspect effective DPS, retained damage %, and 200 HP TTK drop-off."}
           </span>
         )}
       </div>

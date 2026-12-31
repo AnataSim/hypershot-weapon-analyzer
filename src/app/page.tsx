@@ -194,6 +194,7 @@ export default function HomePage() {
   } | null>(null);
   const [splashFading, setSplashFading] = useState(false);
   const [splashGone, setSplashGone] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const layoutRef = useRef<HTMLDivElement | null>(null);
@@ -211,6 +212,30 @@ export default function HomePage() {
   useEffect(() => {
     setHoveredTierCard(null);
   }, [tab, activePageId, loadout, subloadout]);
+
+  useEffect(() => {
+    if (!mobileDrawerOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onEsc);
+    };
+  }, [mobileDrawerOpen]);
+
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerWidth > 960) {
+        setMobileDrawerOpen(false);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   useEffect(() => {
     if (!isAdmin && tab === "settings") {
@@ -1611,8 +1636,83 @@ export default function HomePage() {
           ))}
         </div>
       )}
-      <div ref={layoutRef} className={`armory-layout ${activeThemeClass}`}>
-        <aside className="tactical-rail">
+      <div ref={layoutRef} className={`armory-layout ${hydrated ? "js" : ""} ${activeThemeClass}`}>
+        <div className="mobile-topbar">
+          <button
+            type="button"
+            className="mobile-drawer-trigger"
+            onClick={() => setMobileDrawerOpen(true)}
+            aria-label="Open loadout, trait filters, and account drawer"
+            aria-expanded={mobileDrawerOpen}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <line x1="4" y1="6" x2="20" y2="6" />
+              <line x1="4" y1="12" x2="16" y2="12" />
+              <line x1="4" y1="18" x2="20" y2="18" />
+            </svg>
+            <span>Filters</span>
+            {(loadout !== "All" || flySwatter > 0 || vampire > 0) && (
+              <span className="mobile-filter-badge">
+                {(loadout !== "All" ? 1 : 0) + (flySwatter > 0 ? 1 : 0) + (vampire > 0 ? 1 : 0)}
+              </span>
+            )}
+          </button>
+
+          <div className="mobile-topbar-brand">
+            <div className="brand-mark mobile-brand-mark" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="8" />
+                <line x1="12" y1="2" x2="12" y2="6" />
+                <line x1="12" y1="18" x2="12" y2="22" />
+                <line x1="2" y1="12" x2="6" y2="12" />
+                <line x1="18" y1="12" x2="22" y2="12" />
+              </svg>
+            </div>
+            <div className="mobile-brand-copy">
+              <strong>Hypershot</strong>
+              <span>{categoryLabel}{flySwatter > 0 ? ` / FS ${flySwatter}` : ""}{vampire > 0 ? ` / Vamp ${vampire}` : ""}</span>
+            </div>
+          </div>
+
+          <div className="mobile-topbar-actions">
+            {isAdmin ? (
+              <button
+                type="button"
+                className={`primary mobile-add-btn ${christmasMode ? "btn-winter-primary" : ""}`}
+                onClick={() => {
+                  setEditingWeapon(null);
+                  setModalOpen(true);
+                }}
+                aria-label="Add weapon"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <line x1="12" y1="5" x2="12" y2="19" />
+                  <line x1="5" y1="12" x2="19" y2="12" />
+                </svg>
+                <span>Add</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ghost mobile-signin-btn"
+                onClick={handleAdminSignIn}
+                aria-label="Admin sign in"
+              >
+                <span>Admin</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {mobileDrawerOpen && (
+          <div
+            className="mobile-drawer-scrim"
+            aria-hidden="true"
+            onClick={() => setMobileDrawerOpen(false)}
+          />
+        )}
+
+        <aside className={`tactical-rail ${mobileDrawerOpen ? "is-drawer-open" : ""}`}>
           <div className="rail-brand">
             <div className="brand-mark" aria-hidden="true">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
@@ -1644,6 +1744,17 @@ export default function HomePage() {
                 </svg>
               </button>
             )}
+            <button
+              type="button"
+              className="rail-drawer-close"
+              onClick={() => setMobileDrawerOpen(false)}
+              aria-label="Close drawer"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
           </div>
 
           {syncProgress && (
@@ -1672,7 +1783,14 @@ export default function HomePage() {
                   ...(isAdmin ? ([["settings", "Calibration", null]] as [TabType, string, number | null][]) : [])
                 ] as [TabType, string, number | null][]
               ).map(([key, label, count]) => (
-                <button key={key} className={`rail-nav-btn ${tab === key ? "active" : ""}`} onClick={() => setTab(key)}>
+                <button
+                  key={key}
+                  className={`rail-nav-btn ${tab === key ? "active" : ""}`}
+                  onClick={() => {
+                    setTab(key);
+                    setMobileDrawerOpen(false);
+                  }}
+                >
                   <span className="rail-nav-icon">{renderNavIcon(key)}</span>
                   <span>{label}</span>
                   {count !== null && <span className="rail-nav-badge">{count}</span>}
@@ -1785,6 +1903,7 @@ export default function HomePage() {
               className={`primary ${christmasMode ? "btn-winter-primary" : ""}`}
               style={{ width: "100%" }}
               onClick={() => {
+                setMobileDrawerOpen(false);
                 setEditingWeapon(null);
                 setModalOpen(true);
               }}
@@ -1879,7 +1998,15 @@ export default function HomePage() {
                 )}
               </>
             ) : (
-              <button type="button" className="ghost" style={{ width: "100%" }} onClick={handleAdminSignIn}>
+              <button
+                type="button"
+                className="ghost"
+                style={{ width: "100%" }}
+                onClick={() => {
+                  setMobileDrawerOpen(false);
+                  handleAdminSignIn();
+                }}
+              >
                 Admin Sign In
               </button>
             )}
@@ -3814,6 +3941,7 @@ export default function HomePage() {
                               openDetail(w.id);
                             }}
                             onMouseEnter={(e) => {
+                              if (window.innerWidth <= 960 || !window.matchMedia("(hover: hover)").matches) return;
                               const rect = e.currentTarget.getBoundingClientRect();
                               const cardW = 360;
                               const cardH = 420;
@@ -4193,6 +4321,35 @@ export default function HomePage() {
           ))}
         </div>
       )}
+
+      <nav className="mobile-bottom-nav" aria-label="Mobile primary navigation">
+        {(
+          [
+            ["dashboard", "Weapon", filteredAnalyzed.length],
+            ["stat-rank", "Ranking", null],
+            ["detail", "Inspect", null],
+            ["compare", "Compare", compareAnalyzed.length > 0 ? compareAnalyzed.length : null],
+            ["tierlist", "Tier List", null],
+            ...(isAdmin ? ([["settings", "Calibrate", null]] as [TabType, string, number | null][]) : [])
+          ] as [TabType, string, number | null][]
+        ).map(([key, label, count]) => (
+          <button
+            key={key}
+            type="button"
+            className={`mobile-nav-item ${tab === key ? "active" : ""}`}
+            onClick={() => {
+              setTab(key);
+              setMobileDrawerOpen(false);
+            }}
+          >
+            <span className="mobile-nav-icon-wrap">
+              {renderNavIcon(key)}
+              {count !== null && count > 0 && <span className="mobile-nav-badge">{count}</span>}
+            </span>
+            <span className="mobile-nav-label">{label}</span>
+          </button>
+        ))}
+      </nav>
 
       <InputModal
         open={modalOpen && isAdmin}
