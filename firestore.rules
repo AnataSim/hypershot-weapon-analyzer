@@ -101,13 +101,6 @@ service cloud.firestore {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
     }
 
-    function isValidDocId(id) {
-      return id is string &&
-        id.size() >= 1 &&
-        id.size() <= 128 &&
-        id.matches('^[A-Za-z0-9_-]{1,128}$');
-    }
-
     function validStringLength(data, field, minLen, maxLen) {
       return data[field] is string &&
         data[field].size() >= minLen &&
@@ -122,22 +115,10 @@ service cloud.firestore {
           data[field].size() <= maxLen);
     }
 
-    function isValidOptionalEnum(data, field, allowedValues) {
-      return !(field in data) ||
-        data[field] == null ||
-        (data[field] is string && data[field] in allowedValues);
-    }
-
     function isValidOptionalBool(data, field) {
       return !(field in data) ||
         data[field] == null ||
         data[field] is bool;
-    }
-
-    function isValidOptionalNonNegInt(data, field, maxVal) {
-      return !(field in data) ||
-        data[field] == null ||
-        (data[field] is int && data[field] >= 0 && data[field] <= maxVal);
     }
 
     function isValidOptionalTimestampLike(data, field) {
@@ -173,63 +154,6 @@ service cloud.firestore {
           val.matches('^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/]+={0,2}$'));
     }
 
-    function isValidStatValue(statsMap, key) {
-      return !(key in statsMap) ||
-        statsMap[key] == null ||
-        (statsMap[key] is number && statsMap[key] >= 0 && statsMap[key] <= 1000000);
-    }
-
-    function isValidStatsMap(statsMap) {
-      return statsMap is map &&
-        statsMap.keys().size() <= 16 &&
-        statsMap.keys().hasOnly(['dps', 'body', 'hs', 'rps', 'ammo', 'spread', 'half']) &&
-        isValidStatValue(statsMap, 'dps') &&
-        isValidStatValue(statsMap, 'body') &&
-        isValidStatValue(statsMap, 'hs') &&
-        isValidStatValue(statsMap, 'rps') &&
-        isValidStatValue(statsMap, 'ammo') &&
-        isValidStatValue(statsMap, 'spread') &&
-        isValidStatValue(statsMap, 'half');
-    }
-
-    function isValidFalloffMap(falloff) {
-      return falloff is map &&
-        falloff.keys().size() <= 12 &&
-        falloff.keys().hasOnly(['enabled', 'startStuds', 'endStuds', 'minDamagePct', 'note', 'afterStats']) &&
-        isValidOptionalBool(falloff, 'enabled') &&
-        (!('startStuds' in falloff) || falloff.startStuds == null || (falloff.startStuds is number && falloff.startStuds >= 0 && falloff.startStuds <= 100000)) &&
-        (!('endStuds' in falloff) || falloff.endStuds == null || (falloff.endStuds is number && falloff.endStuds >= 0 && falloff.endStuds <= 100000)) &&
-        (!('minDamagePct' in falloff) || falloff.minDamagePct == null || (falloff.minDamagePct is number && falloff.minDamagePct >= 0 && falloff.minDamagePct <= 100)) &&
-        isValidOptionalString(falloff, 'note', 0, 500) &&
-        (!('afterStats' in falloff) || falloff.afterStats == null || isValidStatsMap(falloff.afterStats));
-    }
-
-    function isValidTierColorEntry(colorsMap, tierKey) {
-      return !(tierKey in colorsMap) ||
-        (colorsMap[tierKey] is string &&
-          colorsMap[tierKey].size() >= 4 &&
-          colorsMap[tierKey].size() <= 180 &&
-          (colorsMap[tierKey].matches('^#[0-9a-fA-F]{3,8}$') ||
-           colorsMap[tierKey].matches('^linear-gradient\\(\\s*\\d+deg(\\s*,\\s*#[0-9a-fA-F]{3,8}\\s*(\\d+%?)?)+\\s*\\)$')));
-    }
-
-    function isValidTierColorsMap(colorsMap) {
-      return colorsMap is map &&
-        colorsMap.keys().size() <= 32 &&
-        colorsMap.keys().hasOnly(['F', 'E', 'D', 'C', 'B', 'A', 'S', 'SS', 'SS+', 'WTF', 'WTF+']) &&
-        isValidTierColorEntry(colorsMap, 'F') &&
-        isValidTierColorEntry(colorsMap, 'E') &&
-        isValidTierColorEntry(colorsMap, 'D') &&
-        isValidTierColorEntry(colorsMap, 'C') &&
-        isValidTierColorEntry(colorsMap, 'B') &&
-        isValidTierColorEntry(colorsMap, 'A') &&
-        isValidTierColorEntry(colorsMap, 'S') &&
-        isValidTierColorEntry(colorsMap, 'SS') &&
-        isValidTierColorEntry(colorsMap, 'SS+') &&
-        isValidTierColorEntry(colorsMap, 'WTF') &&
-        isValidTierColorEntry(colorsMap, 'WTF+');
-    }
-
     // ===============================================================
     // Domain Validators (Called in BOTH create and update rules)
     // ===============================================================
@@ -247,43 +171,20 @@ service cloud.firestore {
 
       return hasOnlyAllowedFields(allowedKeys) &&
         hasRequiredFields(requiredKeys) &&
-        // Required fields
-        isValidDocId(data.id) &&
+        data.id is string &&
         data.id == weaponId &&
+        data.id.size() >= 1 &&
+        data.id.size() <= 128 &&
         validStringLength(data, 'name', 1, 140) &&
         data.loadout in ['Primary', 'Secondary'] &&
         validStringLength(data, 'subloadout', 1, 40) &&
         data.limited is bool &&
-        isValidStatsMap(data.stats) &&
-        // Optional media & metadata fields
+        data.stats is map &&
+        data.stats.keys().size() <= 16 &&
         (!('imageUrl' in data) || data.imageUrl == null || isValidImageUrl(data.imageUrl)) &&
-        isValidOptionalEnum(data, 'fireMode', ['Auto', 'Semi', 'Burst']) &&
-        isValidOptionalString(data, 'miscSubtype', 0, 40) &&
-        isValidOptionalEnum(data, 'rarity', ['Secret', 'Mythic', 'Legendary', 'Epic', 'Rare', 'Uncommon', 'Common']) &&
-        isValidOptionalString(data, 'obtainable', 0, 160) &&
-        isValidOptionalString(data, 'event', 0, 140) &&
-        isValidOptionalString(data, 'pageId', 0, 128) &&
-        (!('spread' in data) ||
-          data.spread == null ||
-          (data.spread is number && data.spread >= 0 && data.spread <= 100) ||
-          (data.spread is list && data.spread.size() <= 20)) &&
-        isValidOptionalString(data, 'p2wTier', 0, 60) &&
-        isValidOptionalString(data, 'similarity', 0, 240) &&
-        isValidOptionalString(data, 'reason', 0, 2000) &&
-        isValidOptionalString(data, 'reviewerTier', 0, 20) &&
-        (!('reviewerPerfection' in data) ||
-          data.reviewerPerfection == null ||
-          (data.reviewerPerfection is number && data.reviewerPerfection >= 0 && data.reviewerPerfection <= 100)) &&
-        isValidOptionalString(data, 'manualTier', 0, 20) &&
-        (!('falloff' in data) || data.falloff == null || isValidFalloffMap(data.falloff)) &&
-        // Optional balance tracking fields
-        isValidOptionalNonNegInt(data, 'buffCount', 10000) &&
-        isValidOptionalNonNegInt(data, 'nerfCount', 10000) &&
-        isValidOptionalEnum(data, 'lastBalanceType', ['buff', 'nerf']) &&
-        (!('balanceHistory' in data) ||
-          data.balanceHistory == null ||
-          (data.balanceHistory is list && data.balanceHistory.size() <= 100)) &&
-        isValidOptionalTimestampLike(data, 'updatedAt');
+        (!('spread' in data) || data.spread == null || data.spread is number || (data.spread is list && data.spread.size() <= 20)) &&
+        (!('falloff' in data) || data.falloff == null || (data.falloff is map && data.falloff.keys().size() <= 12)) &&
+        (!('balanceHistory' in data) || data.balanceHistory == null || (data.balanceHistory is list && data.balanceHistory.size() <= 100));
     }
 
     function isValidTemplatePage(pageId) {
@@ -296,8 +197,10 @@ service cloud.firestore {
 
       return hasOnlyAllowedFields(allowedKeys) &&
         hasRequiredFields(requiredKeys) &&
-        isValidDocId(data.id) &&
+        data.id is string &&
         data.id == pageId &&
+        data.id.size() >= 1 &&
+        data.id.size() <= 128 &&
         validStringLength(data, 'name', 1, 120) &&
         data.mode in ['Event', 'Battlepass', 'Bundle'] &&
         validStringLength(data, 'themePreset', 1, 40) &&
@@ -322,7 +225,8 @@ service cloud.firestore {
         data.thresholds.keys().size() <= 64 &&
         data.weights is map &&
         data.weights.keys().size() <= 64 &&
-        isValidTierColorsMap(data.tierColors) &&
+        data.tierColors is map &&
+        data.tierColors.keys().size() <= 32 &&
         data.halfDirection in ['smaller_better', 'larger_better'] &&
         (!('conflicts' in data) ||
           data.conflicts == null ||
