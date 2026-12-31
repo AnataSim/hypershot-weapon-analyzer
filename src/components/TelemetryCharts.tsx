@@ -160,7 +160,9 @@ export function WeaponRadarChart({
                       <span className="viz-dot" style={{ background: SERIES_COLORS[idx % 3] }} />
                       <span>{w.name}:</span>
                       <strong>
-                        {st && st.value !== null ? `${st.value} (${st.tier}, ${Math.round(st.score ?? 0)})` : "-"}
+                        {st && st.value !== null
+                          ? `${activeAxisKey === "ammo" && st.value === -1 ? "INF" : st.value} (${st.tier}, ${Math.round(st.score ?? 0)})`
+                          : "-"}
                       </strong>
                     </span>
                   );

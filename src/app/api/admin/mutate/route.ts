@@ -64,7 +64,16 @@ function sanitizeStatsMap(raw: unknown): Record<string, number | null> {
   const out: Record<string, number | null> = {};
   for (const k of VALID_STAT_KEYS) {
     if (k in src) {
-      out[k] = cleanOptNumber(src[k], 0, 1_000_000);
+      const rawVal = src[k];
+      if (
+        k === "ammo" &&
+        (rawVal === -1 ||
+          (typeof rawVal === "string" && /^(?:inf(?:inite)?|-1|\u221e)$/i.test(rawVal.trim())))
+      ) {
+        out[k] = -1;
+      } else {
+        out[k] = cleanOptNumber(rawVal, 0, 1_000_000);
+      }
     }
   }
   return out;

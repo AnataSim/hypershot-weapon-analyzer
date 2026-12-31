@@ -582,6 +582,21 @@ pub fn parse_weapon_text_block(raw_text: &str) -> Vec<ParsedWeapon> {
                         }
                     }
 
+                    if stat_key == "ammo" {
+                        let clean_ammo = raw_val
+                            .split(|c: char| c == '(' || c.is_whitespace())
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        if clean_ammo.eq_ignore_ascii_case("inf")
+                            || clean_ammo.eq_ignore_ascii_case("infinite")
+                            || clean_ammo == "∞"
+                        {
+                            cur.stats.insert("ammo".to_string(), Some(-1.0));
+                            continue;
+                        }
+                    }
+
                     if let Some((num, _)) = extract_leading_number(raw_val) {
                         if stat_key == "spread" {
                             cur.spread = Some(num);
@@ -663,7 +678,12 @@ pub fn format_weapon_copy_text(w: &Value) -> String {
                         .filter(|s| !s.is_empty())
                         .map(|t| format!(" ({})", t))
                         .unwrap_or_default();
-                    stat_parts.push(format!("{}: {}{}", stat_label(k), format_num_js(val), tier_suffix));
+                    let formatted_val = if k == "ammo" && (val - (-1.0)).abs() < 1e-6 {
+                        "INF".to_string()
+                    } else {
+                        format_num_js(val)
+                    };
+                    stat_parts.push(format!("{}: {}{}", stat_label(k), formatted_val, tier_suffix));
                 }
             }
         }
@@ -736,16 +756,25 @@ pub fn format_all_weapons_copy_text(
         let variant = variant_label(w);
         let mut stat_parts = Vec::new();
         let results = w.get("baseEval").and_then(|b| b.get("statResults"));
-        for k in ["dps", "body", "hs", "rps", "spread"] {
+        for k in ["dps", "body", "hs", "rps", "ammo", "spread"] {
             if let Some(res) = results.and_then(|r| r.get(k)) {
                 if let Some(val) = res.get("value").and_then(|v| v.as_f64()) {
+                    let is_inf_ammo = k == "ammo" && (val - (-1.0)).abs() < 1e-6;
+                    if k == "ammo" && !is_inf_ammo {
+                        continue;
+                    }
                     let tier_suffix = res
                         .get("tier")
                         .and_then(|t| t.as_str())
                         .filter(|s| !s.is_empty())
                         .map(|t| format!(" ({})", t))
                         .unwrap_or_default();
-                    stat_parts.push(format!("{}: {}{}", stat_label(k), format_num_js(val), tier_suffix));
+                    let formatted_val = if is_inf_ammo {
+                        "INF".to_string()
+                    } else {
+                        format_num_js(val)
+                    };
+                    stat_parts.push(format!("{}: {}{}", stat_label(k), formatted_val, tier_suffix));
                 }
             }
         }

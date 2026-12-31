@@ -34,6 +34,7 @@ export function NerfBuffModal({
   const [hs, setHs] = useState("");
   const [rps, setRps] = useState("");
   const [ammo, setAmmo] = useState("");
+  const [infiniteAmmo, setInfiniteAmmo] = useState(false);
   const [isSummarySpread, setIsSummarySpread] = useState(false);
   const [singleSpread, setSingleSpread] = useState("");
   const [spreadBars, setSpreadBars] = useState<string[]>(Array(10).fill("0"));
@@ -65,7 +66,13 @@ export function NerfBuffModal({
     setBody(weapon.stats?.body != null ? String(weapon.stats.body) : "");
     setHs(weapon.stats?.hs != null ? String(weapon.stats.hs) : "");
     setRps(weapon.stats?.rps != null ? String(weapon.stats.rps) : "");
-    setAmmo(weapon.stats?.ammo != null ? String(weapon.stats.ammo) : "");
+    if (weapon.stats?.ammo === -1) {
+      setInfiniteAmmo(true);
+      setAmmo("INF");
+    } else {
+      setInfiniteAmmo(false);
+      setAmmo(weapon.stats?.ammo != null ? String(weapon.stats.ammo) : "");
+    }
 
     if (typeof weapon.spread === "number") {
       setIsSummarySpread(true);
@@ -169,7 +176,7 @@ export function NerfBuffModal({
             body: toNum(body),
             hs: toNum(hs),
             rps: toNum(rps),
-            ammo: toNum(ammo)
+            ammo: infiniteAmmo || /^(?:inf(?:inite)?|\u221e|-1)$/i.test(ammo.trim()) ? -1 : toNum(ammo)
           },
           fireMode: weapon.fireMode || "Auto",
           startStuds: Number(studStart) || 50,
@@ -213,7 +220,13 @@ export function NerfBuffModal({
       if (data.body != null) setBody(String(data.body));
       if (data.hs != null) setHs(String(data.hs));
       if (data.rps != null) setRps(String(data.rps));
-      if (data.ammo != null) setAmmo(String(data.ammo));
+      if (data.infiniteAmmo === true || data.ammo === "INF" || data.ammo === -1) {
+        setInfiniteAmmo(true);
+        setAmmo("INF");
+      } else if (data.ammo != null) {
+        setInfiniteAmmo(false);
+        setAmmo(String(data.ammo));
+      }
       if (Array.isArray(data.spread) && data.spread.length === 10) {
         setIsSummarySpread(false);
         setSpreadBars(data.spread.map((v: number) => String(v)));
@@ -260,15 +273,17 @@ export function NerfBuffModal({
     e.preventDefault();
     setErrorMsg("");
 
+    const isInfAmmo = infiniteAmmo || /^(?:inf(?:inite)?|\u221e|-1)$/i.test(ammo.trim());
     const newStats: Record<string, number | null> = {
       dps: toNum(dps),
       body: toNum(body),
       hs: toNum(hs),
       rps: toNum(rps),
-      ammo: toNum(ammo)
+      ammo: isInfAmmo ? -1 : toNum(ammo)
     };
 
     for (const [k, v] of Object.entries(newStats)) {
+      if (k === "ammo" && v === -1) continue;
       if (v !== null && (Number.isNaN(v) || v < 0)) {
         setErrorMsg(`${(STAT_LABELS as Record<string, string>)[k]} cannot be negative.`);
         return;
@@ -366,9 +381,20 @@ export function NerfBuffModal({
 
   const renderStatDiff = (key: string) => {
     const oldVal = weapon.stats?.[key] ?? null;
-    const newVal = toNum(fieldVals[key]);
+    const newVal =
+      key === "ammo" && (infiniteAmmo || /^(?:inf(?:inite)?|\u221e|-1)$/i.test(ammo.trim()))
+        ? -1
+        : toNum(fieldVals[key]);
     if (oldVal === null || newVal === null || Number.isNaN(newVal) || Math.abs(newVal - oldVal) < 1e-6) {
       return null;
+    }
+    if (key === "ammo" && (oldVal === -1 || newVal === -1)) {
+      const isUp = newVal === -1;
+      return (
+        <span className={`balance-diff-tag ${isUp ? "is-buff" : "is-nerf"}`}>
+          {oldVal === -1 ? "INF" : oldVal} -&gt; {newVal === -1 ? "INF" : newVal}
+        </span>
+      );
     }
     const delta = Number((newVal - oldVal).toFixed(2));
     const isUp = delta > 0;
@@ -496,15 +522,53 @@ export function NerfBuffModal({
               <div className="field-group" key={k}>
                 <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
                   <span>{k === "ammo" ? "Ammo (optional)" : (STAT_LABELS as Record<string, string>)[k]}</span>
-                  {renderStatDiff(k)}
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {renderStatDiff(k)}
+                    {k === "ammo" && (
+                      <button
+                        type="button"
+                        className={`quick-chip ${infiniteAmmo ? "active" : ""}`}
+                        style={{ padding: "1px 8px", fontSize: "0.72rem" }}
+                        onClick={() => {
+                          const next = !infiniteAmmo;
+                          setInfiniteAmmo(next);
+                          setAmmo(next ? "INF" : "");
+                        }}
+                      >
+                        INF
+                      </button>
+                    )}
+                  </span>
                 </label>
-                <input
-                  type="number"
-                  step={k === "ammo" ? "1" : "any"}
-                  min="0"
-                  value={fieldVals[k]}
-                  onChange={(e) => fieldSetters[k](e.target.value)}
-                />
+                {k === "ammo" ? (
+                  infiniteAmmo ? (
+                    <input type="text" value="INF (Infinite Ammo)" readOnly />
+                  ) : (
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="e.g. 30 or INF"
+                      value={ammo}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        if (/^inf(?:inite)?$/i.test(v.trim())) {
+                          setInfiniteAmmo(true);
+                          setAmmo("INF");
+                        } else {
+                          setAmmo(v);
+                        }
+                      }}
+                    />
+                  )
+                ) : (
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={fieldVals[k]}
+                    onChange={(e) => fieldSetters[k](e.target.value)}
+                  />
+                )}
               </div>
             ))}
           </div>

@@ -8,6 +8,12 @@ use crate::constants::{
     STAT_KEYS, THRESHOLD_SCORES, TIERS, TTK_THRESHOLDS,
 };
 
+pub const INFINITE_AMMO: f64 = -1.0;
+
+pub fn is_infinite_ammo(val: Option<f64>) -> bool {
+    val.is_some_and(|x| (x - INFINITE_AMMO).abs() < 1e-6)
+}
+
 pub fn clamp(val: f64, min: f64, max: f64) -> f64 {
     val.max(min).min(max)
 }
@@ -399,6 +405,7 @@ pub fn simulate_ttk_200_ext(
         ),
         "bow" => format!("{}s arrow draw added between shots.", per_shot_delay),
         "explosive" | "bomb" => match ammo {
+            _ if is_infinite_ammo(ammo) => "Infinite ammo (INF) — no reload delay between blasts.".to_string(),
             Some(a) if a <= 1.0 => format!("1 round. Reloads {}s after every blast.", shell_reload),
             Some(a) => format!("{} rounds, shells reload one by one ({}s each).", a, shell_reload),
             None => "Ammo unknown, reload not simulated.".to_string(),
@@ -508,6 +515,24 @@ pub fn compute_stat_set_score(
             continue;
         };
 
+        if key == "ammo" && is_infinite_ammo(Some(val)) {
+            stat_results.insert(
+                key.to_string(),
+                StatEval {
+                    value: Some(INFINITE_AMMO),
+                    score: Some(100.0),
+                    tier: Some("WTF+".to_string()),
+                    perfection: Some(100),
+                },
+            );
+            let w = *weights.get(key).unwrap_or(&0.0);
+            if w > 0.0 {
+                weighted_sum += 100.0 * w;
+                weight_total += w;
+            }
+            continue;
+        }
+
         let lower = (key == "spread" && spread_lower_is_better) || (key == "half" && half_lower_is_better);
         let th = thresholds
             .get(key)
@@ -614,7 +639,24 @@ pub fn extract_stats_map(val: Option<&Value>) -> BTreeMap<String, Option<f64>> {
     let mut map = BTreeMap::new();
     if let Some(Value::Object(obj)) = val {
         for (k, v) in obj {
-            map.insert(k.clone(), json_to_opt_f64(Some(v)));
+            if k == "ammo" {
+                if let Some(s) = v.as_str() {
+                    let t = s.trim();
+                    if t.eq_ignore_ascii_case("inf")
+                        || t.eq_ignore_ascii_case("infinite")
+                        || t == "∞"
+                    {
+                        map.insert(k.clone(), Some(INFINITE_AMMO));
+                        continue;
+                    }
+                }
+            }
+            let parsed = json_to_opt_f64(Some(v));
+            if k == "ammo" && is_infinite_ammo(parsed) {
+                map.insert(k.clone(), Some(INFINITE_AMMO));
+            } else {
+                map.insert(k.clone(), parsed);
+            }
         }
     }
     map
@@ -1105,6 +1147,9 @@ pub fn calibrate_thresholds_for_sub_loadout(
                 json_to_opt_f64(w.get("stats").and_then(|s| s.get(stat_key)))
             };
             if let Some(v) = val {
+                if stat_key == "ammo" && is_infinite_ammo(Some(v)) {
+                    continue;
+                }
                 points.push((v, target_score));
             }
         }
@@ -1308,15 +1353,23 @@ pub fn compare_analyzed_weapons(weapons: &[Value]) -> Value {
             })
             .collect();
 
+        let effective_metric = |val: Option<f64>, sc: Option<f64>| -> Option<f64> {
+            if key == "ammo" && is_infinite_ammo(val) {
+                if !same_subloadout {
+                    sc.or(Some(100.0))
+                } else {
+                    Some(1_000_000_000.0)
+                }
+            } else if key == "spread" || !same_subloadout {
+                sc
+            } else {
+                val.or(sc)
+            }
+        };
+
         let valid_metrics: Vec<f64> = stat_entries
             .iter()
-            .filter_map(|(val, sc)| {
-                if key == "spread" || !same_subloadout {
-                    *sc
-                } else {
-                    val.or(*sc)
-                }
-            })
+            .filter_map(|(val, sc)| effective_metric(*val, *sc))
             .collect();
 
         if valid_metrics.is_empty() {
@@ -1329,12 +1382,8 @@ pub fn compare_analyzed_weapons(weapons: &[Value]) -> Value {
             .iter()
             .enumerate()
             .filter_map(|(i, (val, sc))| {
-                let m = if key == "spread" || !same_subloadout {
-                    *sc
-                } else {
-                    val.or(*sc)
-                };
-                m.and_then(|mv| if (mv - best_metric).abs() < 1e-6 { Some(i) } else { None })
+                effective_metric(*val, *sc)
+                    .and_then(|mv| if (mv - best_metric).abs() < 1e-6 { Some(i) } else { None })
             })
             .collect();
 
@@ -1346,11 +1395,18 @@ pub fn compare_analyzed_weapons(weapons: &[Value]) -> Value {
         let mut sorted_m = valid_metrics.clone();
         sorted_m.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
         let is_tie = sorted_m.len() >= 2 && (sorted_m[0] - sorted_m[1]).abs() < 1e-6;
+        let has_inf_ammo = key == "ammo" && stat_entries.iter().any(|(v, _)| is_infinite_ammo(*v));
 
         let delta_label = if sorted_m.len() < 2 {
             "-".to_string()
         } else if is_tie {
-            "Tied".to_string()
+            if has_inf_ammo {
+                "Tied (INF)".to_string()
+            } else {
+                "Tied".to_string()
+            }
+        } else if has_inf_ammo {
+            "Infinite Ammo (INF)".to_string()
         } else if key != "spread" && same_subloadout {
             let mut raw_vals: Vec<f64> = stat_entries.iter().filter_map(|(v, _)| *v).collect();
             raw_vals.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));

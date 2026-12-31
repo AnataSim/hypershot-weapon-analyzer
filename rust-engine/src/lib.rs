@@ -452,5 +452,27 @@ mod tests {
         );
         let sp = &cal.thresholds["spread"];
         assert!(sp[sp.len() - 1] > sp[0]);
+
+        // Infinite Ammo (INF) end-to-end verification
+        let inf_analyzed = analyze_weapon_json(
+            &json!({
+                "id": "w-fiery",
+                "name": "Fiery Road Rager",
+                "loadout": "Primary",
+                "subloadout": "Sniper",
+                "fireMode": "Semi",
+                "stats": { "dps": 286, "body": 200, "hs": 300, "rps": 1.4, "ammo": "INF" },
+                "spread": [0,0,0,0,0,0,0,0,0,0]
+            }),
+            &SettingsInput::default(),
+            None,
+        );
+        assert_eq!(inf_analyzed["baseEval"]["statResults"]["ammo"]["value"], json!(-1.0));
+        assert_eq!(inf_analyzed["baseEval"]["statResults"]["ammo"]["tier"], json!("WTF+"));
+        assert_eq!(inf_analyzed["baseEval"]["statResults"]["ammo"]["score"], json!(100.0));
+        let copy_txt = format_weapon_copy_text(&inf_analyzed);
+        assert!(copy_txt.contains("Ammo: INF (WTF+)"));
+        let reparsed = parse_weapon_text_block(&copy_txt);
+        assert_eq!(reparsed[0].stats["ammo"], Some(-1.0));
     }
 }

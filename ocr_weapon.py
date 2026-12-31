@@ -418,8 +418,10 @@ def parse_ocr_results(ocr: RapidOCR, img: np.ndarray) -> dict:
                     if m_arrow and not is_ammo:
                         return float(m_arrow.group(1)), float(m_arrow.group(2))
 
-                    # 2. Pure number or ammo "40 | 240"
+                    # 2. Pure number or ammo "40 | 240" or "INF"
                     if is_ammo:
+                        if re.match(r"^(?:INF(?:INITE)?|1NF|lNF|\|NF|INP|INE|∞)\b", txt, re.I):
+                            return -1.0, None
                         m_am = re.match(r"^(\d+(?:\.\d+)?)\s*(?:[|/\\]|$)", txt)
                         if m_am:
                             return float(m_am.group(1)), None
@@ -447,6 +449,9 @@ def parse_ocr_results(ocr: RapidOCR, img: np.ndarray) -> dict:
     data["hs"], data["falloffHs"] = extract_stat(r"head\s*damage")
     data["rps"], _ = extract_stat(r"fire\s*rate|\brps\b")
     data["ammo"], _ = extract_stat(r"^ammo$", is_ammo=True)
+    if data["ammo"] == -1.0:
+        data["ammo"] = "INF"
+        data["infiniteAmmo"] = True
 
     if data["minDamagePct"] is None:
         ratios = []

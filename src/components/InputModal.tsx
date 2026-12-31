@@ -127,6 +127,7 @@ export function InputModal({
   const [hs, setHs] = useState("");
   const [rps, setRps] = useState("");
   const [ammo, setAmmo] = useState("");
+  const [infiniteAmmo, setInfiniteAmmo] = useState(false);
   const [isSummarySpread, setIsSummarySpread] = useState(false);
 
   // Image OCR & hsvalues photo state
@@ -181,7 +182,13 @@ export function InputModal({
       setBody(editingWeapon.stats?.body != null ? String(editingWeapon.stats.body) : "");
       setHs(editingWeapon.stats?.hs != null ? String(editingWeapon.stats.hs) : "");
       setRps(editingWeapon.stats?.rps != null ? String(editingWeapon.stats.rps) : "");
-      setAmmo(editingWeapon.stats?.ammo != null ? String(editingWeapon.stats.ammo) : "");
+      if (editingWeapon.stats?.ammo === -1) {
+        setInfiniteAmmo(true);
+        setAmmo("INF");
+      } else {
+        setInfiniteAmmo(false);
+        setAmmo(editingWeapon.stats?.ammo != null ? String(editingWeapon.stats.ammo) : "");
+      }
 
       if (typeof editingWeapon.spread === "number") {
         setIsSummarySpread(true);
@@ -236,6 +243,7 @@ export function InputModal({
       setHs("");
       setRps("");
       setAmmo("");
+      setInfiniteAmmo(false);
       setImageFile(null);
       setIsSummarySpread(false);
       setSingleSpread("");
@@ -373,15 +381,17 @@ export function InputModal({
     }
 
     const toNum = (s: string) => (s.trim() === "" ? null : Number(s.trim().replace(",", ".")));
+    const isInfAmmo = infiniteAmmo || /^(?:inf(?:inite)?|\u221e|-1)$/i.test(ammo.trim());
     const stats: Record<string, number | null> = {
       dps: toNum(dps),
       body: toNum(body),
       hs: toNum(hs),
       rps: toNum(rps),
-      ammo: toNum(ammo)
+      ammo: isInfAmmo ? -1 : toNum(ammo)
     };
 
     for (const [k, v] of Object.entries(stats)) {
+      if (k === "ammo" && v === -1) continue;
       if (v !== null && (Number.isNaN(v) || v < 0)) {
         setErrorMsg(`${(STAT_LABELS as Record<string, string>)[k]} value cannot be negative.`);
         return;
@@ -499,7 +509,7 @@ export function InputModal({
             body: parseNumField(body),
             hs: parseNumField(hs),
             rps: parseNumField(rps),
-            ammo: parseNumField(ammo)
+            ammo: infiniteAmmo || /^(?:inf(?:inite)?|\u221e|-1)$/i.test(ammo.trim()) ? -1 : parseNumField(ammo)
           },
           fireMode: fireMode || "Auto",
           startStuds: Number(studStart) || 50,
@@ -551,6 +561,7 @@ export function InputModal({
         return;
       }
       for (const [k, v] of Object.entries(it.stats || {})) {
+        if (k === "ammo" && Number(v) === -1) continue;
         if (v !== null && v !== undefined && (Number.isNaN(Number(v)) || Number(v) < 0)) {
           setErrorMsg(`${it.name}: ${(STAT_LABELS as Record<string, string>)[k] || k} is invalid or negative.`);
           return;
@@ -641,7 +652,13 @@ export function InputModal({
       if (data.body != null) setBody(String(data.body));
       if (data.hs != null) setHs(String(data.hs));
       if (data.rps != null) setRps(String(data.rps));
-      if (data.ammo != null) setAmmo(String(data.ammo));
+      if (data.infiniteAmmo === true || data.ammo === "INF" || data.ammo === -1) {
+        setInfiniteAmmo(true);
+        setAmmo("INF");
+      } else if (data.ammo != null) {
+        setInfiniteAmmo(false);
+        setAmmo(String(data.ammo));
+      }
       if (data.fireMode === "Auto" || data.fireMode === "Semi" || data.fireMode === "Burst") {
         setFireMode(data.fireMode);
       }
@@ -968,7 +985,42 @@ export function InputModal({
               <div className="field-group"><label>Body</label><input type="number" step="any" min="0" value={body} onChange={(e) => setBody(e.target.value)} /></div>
               <div className="field-group"><label>HS</label><input type="number" step="any" min="0" value={hs} onChange={(e) => setHs(e.target.value)} /></div>
               <div className="field-group"><label>RPS</label><input type="number" step="any" min="0" value={rps} onChange={(e) => setRps(e.target.value)} /></div>
-              <div className="field-group"><label>Ammo (optional)</label><input type="number" step="1" min="0" value={ammo} onChange={(e) => setAmmo(e.target.value)} /></div>
+              <div className="field-group">
+                <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                  <span>Ammo (optional)</span>
+                  <button
+                    type="button"
+                    className={`quick-chip ${infiniteAmmo ? "active" : ""}`}
+                    style={{ padding: "1px 8px", fontSize: "0.72rem" }}
+                    onClick={() => {
+                      const next = !infiniteAmmo;
+                      setInfiniteAmmo(next);
+                      setAmmo(next ? "INF" : "");
+                    }}
+                  >
+                    INF
+                  </button>
+                </label>
+                {infiniteAmmo ? (
+                  <input type="text" value="INF (Infinite Ammo)" readOnly />
+                ) : (
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="e.g. 30 or INF"
+                    value={ammo}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (/^inf(?:inite)?$/i.test(v.trim())) {
+                        setInfiniteAmmo(true);
+                        setAmmo("INF");
+                      } else {
+                        setAmmo(v);
+                      }
+                    }}
+                  />
+                )}
+              </div>
             </div>
 
             <div className="card-recess">

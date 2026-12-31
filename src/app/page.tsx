@@ -544,6 +544,11 @@ export default function HomePage() {
           const sv = rawStats[sk];
           if (sv === null || sv === undefined || sv === "") {
             cleanStats[sk] = null;
+          } else if (
+            sk === "ammo" &&
+            (sv === -1 || /^(?:inf(?:inite)?|-1|\u221e)$/i.test(String(sv).trim()))
+          ) {
+            cleanStats[sk] = -1;
           } else {
             const num = Number(sv);
             cleanStats[sk] = Number.isFinite(num) && num >= 0 && num <= 1_000_000 ? num : null;
@@ -1248,6 +1253,12 @@ export default function HomePage() {
     );
   };
 
+  const formatStatVal = (key: string, val: number | null | undefined): string => {
+    if (val === null || val === undefined) return "-";
+    if (key === "ammo" && val === -1) return "INF";
+    return String(val);
+  };
+
   // Misc archetype + rarity tags shown next to the fire mode tag.
   const renderClassTags = (w: AnalyzedWeapon) => (
     <>
@@ -1258,6 +1269,9 @@ export default function HomePage() {
         </span>
       )}
       {w.rarity && <span className={`tag rarity-tag rarity-${w.rarity.toLowerCase()}`}>{w.rarity}</span>}
+      {w.baseEval.statResults.ammo?.value === -1 && (
+        <span className="tag" title="Infinite Ammo (no reload penalty)">INF Ammo</span>
+      )}
     </>
   );
 
@@ -2363,7 +2377,7 @@ export default function HomePage() {
                                     {(STAT_LABELS as Record<string, string>)[k]}
                                   </span>
                                   <div className="mini-stat-val-row">
-                                    <span className="mini-stat-val">{item && item.value !== null ? item.value : "-"}</span>
+                                    <span className="mini-stat-val">{formatStatVal(k, item?.value)}</span>
                                     {item && item.tier ? (
                                       <span className={`stat-tier-text ${getTierInkClass(item.tier)}`}>{item.tier}</span>
                                     ) : (
@@ -2491,7 +2505,7 @@ export default function HomePage() {
                                   {(STAT_LABELS as Record<string, string>)[k]}
                                 </span>
                                 <div className="mini-stat-val-row">
-                                  <span className="mini-stat-val">{item && item.value !== null ? item.value : "-"}</span>
+                                  <span className="mini-stat-val">{formatStatVal(k, item?.value)}</span>
                                   {item && item.tier ? (
                                     <span className={`stat-tier-text ${getTierInkClass(item.tier)}`}>{item.tier}</span>
                                   ) : (
@@ -2601,7 +2615,7 @@ export default function HomePage() {
                               {renderBalanceBadges(w)}
                             </span>
                           </td>
-                            <td>{res && res.value !== null ? res.value : "-"}</td>
+                            <td>{formatStatVal(statTab, res?.value)}</td>
                             <td>{res && res.tier ? <><TierBadge tier={res.tier} mini tierColors={settings.tierColors} /> <span className="muted">{res.perfection}%</span></> : "-"}</td>
                             <td><TierBadge tier={w.displayTier} mini tierColors={settings.tierColors} /> <span className="muted">{w.displayPerfection}%</span></td>
                           </tr>
@@ -2833,9 +2847,9 @@ export default function HomePage() {
                             </span>
                             <div className="dossier-stat-right">
                               <span className="dossier-stat-val">
-                                {res && res.value !== null ? res.value : "-"}
+                                {formatStatVal(k, res?.value)}
                                 {detailAnalyzed.hasFalloff && afterRes && afterRes.value !== null && afterRes.value !== res?.value
-                                  ? ` -> ${afterRes.value}`
+                                  ? ` -> ${formatStatVal(k, afterRes.value)}`
                                   : ""}
                               </span>
                               {res && res.tier && (
@@ -3018,10 +3032,13 @@ export default function HomePage() {
                           {statDiffs.length > 0 && (
                             <div className="balance-history-diffs">
                               {statDiffs.map((d) => {
-                                const improved = (d.nextV ?? 0) > (d.prevV ?? 0);
+                                const improved =
+                                  d.key === "ammo" && (d.nextV === -1 || d.prevV === -1)
+                                    ? d.nextV === -1
+                                    : (d.nextV ?? 0) > (d.prevV ?? 0);
                                 return (
                                   <span key={d.key} className={`balance-diff-tag ${improved ? "is-buff" : "is-nerf"}`}>
-                                    {(STAT_LABELS as Record<string, string>)[d.key]}: {d.prevV ?? "-"} -&gt; {d.nextV ?? "-"}
+                                    {(STAT_LABELS as Record<string, string>)[d.key]}: {formatStatVal(d.key, d.prevV)} -&gt; {formatStatVal(d.key, d.nextV)}
                                   </span>
                                 );
                               })}
@@ -3293,7 +3310,10 @@ export default function HomePage() {
                     {["dps", "body", "hs", "rps", "ammo", "spread"]
                       .filter((k) => compareMetricFilter === "all" || compareMetricFilter === k)
                       .map((k) => {
-                        const vals = compareAnalyzed.map((w) => w.baseEval.statResults[k]?.value ?? 0);
+                        const vals = compareAnalyzed.map((w) => {
+                          const v = w.baseEval.statResults[k]?.value ?? 0;
+                          return k === "ammo" && v === -1 ? 0 : v;
+                        });
                         const maxVal = Math.max(...vals, 1);
                         const bestScore = Math.max(...compareAnalyzed.map((w) => w.baseEval.statResults[k]?.score ?? -1));
                         return (
@@ -3308,13 +3328,15 @@ export default function HomePage() {
                               const res = w.baseEval.statResults[k];
                               const isWin = compareAnalyzed.length > 1 && res && res.score === bestScore && bestScore >= 0;
                               const barPct =
-                                k === "spread"
-                                  ? res && res.score !== null
-                                    ? Math.max(0.05, res.score / 100)
-                                    : 0
-                                  : res && res.value !== null
-                                    ? Math.max(0.05, res.value / maxVal)
-                                    : 0;
+                                k === "ammo" && res?.value === -1
+                                  ? 1
+                                  : k === "spread"
+                                    ? res && res.score !== null
+                                      ? Math.max(0.05, res.score / 100)
+                                      : 0
+                                    : res && res.value !== null
+                                      ? Math.max(0.05, res.value / maxVal)
+                                      : 0;
                               return (
                                 <div className="cmp-bar-row" key={`${w.id}-${idx}`}>
                                   <div className="cmp-bar-name">
@@ -3332,7 +3354,7 @@ export default function HomePage() {
                                   </div>
                                   <div className="cmp-bar-readout">
                                     {isWin && <span className="cmp-win-tag">WIN</span>}
-                                    <span className="cmp-bar-val">{res && res.value !== null ? res.value : "-"}</span>
+                                    <span className="cmp-bar-val">{formatStatVal(k, res?.value)}</span>
                                     {res && res.tier && (
                                       <span className={`stat-tier-text ${getTierInkClass(res.tier)}`}>{res.tier}</span>
                                     )}
@@ -3537,7 +3559,7 @@ export default function HomePage() {
                                       {sr && sr.value !== null ? (
                                         <>
                                           <div className="cmp-cell-main">
-                                            <span className="cmp-cell-num">{sr.value}</span>
+                                            <span className="cmp-cell-num">{formatStatVal(k, sr.value)}</span>
                                             {sr.tier && (
                                               <span className={`stat-tier-text ${getTierInkClass(sr.tier)}`}>
                                                 {sr.tier}
@@ -4105,7 +4127,7 @@ export default function HomePage() {
                       {(STAT_LABELS as Record<string, string>)[k]}
                     </span>
                     <div className="mini-stat-val-row">
-                      <span className="mini-stat-val">{item && item.value !== null ? item.value : "-"}</span>
+                      <span className="mini-stat-val">{formatStatVal(k, item?.value)}</span>
                       {item && item.tier ? (
                         <span className={`stat-tier-text ${getTierInkClass(item.tier)}`}>{item.tier}</span>
                       ) : (

@@ -19,7 +19,8 @@ export interface WeaponOcrOutput {
   body: number | null;
   hs: number | null;
   rps: number | null;
-  ammo: number | null;
+  ammo: number | "INF" | null;
+  infiniteAmmo?: boolean;
   fireMode: "Auto" | "Semi" | "Burst" | null;
   spread: number[] | null;
   falloffDps: number | null;
@@ -249,7 +250,7 @@ function connectedComponents8(mask: Uint8Array, w: number, h: number): GlyphComp
       const area = pixels.length;
       const cw = maxX - minX + 1;
       const ch = maxY - minY + 1;
-      if (area < 9 || cw > w * 0.88 || ch < 4) continue;
+      if (area < 6 || cw > w * 0.88 || ch < 3) continue;
 
       const compMask = new Uint8Array(cw * ch);
       for (const pIdx of pixels) {
@@ -921,11 +922,48 @@ export async function analyzeWeaponImageBuffer(imageBuffer: Buffer): Promise<Wea
     return [null, null];
   };
 
+  const isInfiniteAmmoToken = (raw: string): boolean => {
+    const cleaned = raw.trim().replace(/[^A-Za-z0-9\u221e|]/g, "");
+    if (!cleaned) return false;
+    return /^(?:INF(?:INITE)?|1NF|lNF|\|NF|INP|INE|\u221e)$/i.test(cleaned);
+  };
+
+  let detectedInfAmmo = false;
+  for (const it of items) {
+    if (/^ammo$/i.test(it.text)) {
+      const rightCands = items
+        .filter((other) => other !== it && Math.abs(other.cy - it.cy) < 22 && other.cx > it.cx)
+        .sort((a, b) => a.cx - b.cx);
+      if (rightCands.some((c) => isInfiniteAmmoToken(c.text) || /\bINF(?:INITE)?\b|\u221e/i.test(c.text))) {
+        detectedInfAmmo = true;
+        break;
+      }
+    }
+  }
+  if (!detectedInfAmmo) {
+    // Secondary check: any standalone right-column "INF" token aligned below RPS and above Other/Spread
+    const rpsItem = items.find((it) => /fire\s*rate|\brps\b/i.test(it.text));
+    for (const it of items) {
+      if (it.cx > img.width * 0.6 && isInfiniteAmmoToken(it.text)) {
+        if (!rpsItem || (it.cy > rpsItem.cy + 8 && it.cy < rpsItem.cy + 90)) {
+          detectedInfAmmo = true;
+          break;
+        }
+      }
+    }
+  }
+
   [out.dps, out.falloffDps] = await extractStatRow(/damage\s*per\s*second/i);
   [out.body, out.falloffBody] = await extractStatRow(/^damage(?:\s*\(?i\)?)?$|^body$/i);
   [out.hs, out.falloffHs] = await extractStatRow(/head\s*damage/i);
   [out.rps] = await extractStatRow(/fire\s*rate|\brps\b/i);
-  [out.ammo] = await extractStatRow(/^ammo$/i, true);
+  if (detectedInfAmmo) {
+    out.ammo = "INF";
+    out.infiniteAmmo = true;
+  } else {
+    const [parsedAmmo] = await extractStatRow(/^ammo$/i, true);
+    out.ammo = parsedAmmo;
+  }
 
   if (out.minDamagePct === null) {
     const pairs: Array<[number | null, number | null]> = [
