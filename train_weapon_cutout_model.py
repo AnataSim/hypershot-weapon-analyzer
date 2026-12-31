@@ -271,11 +271,11 @@ def stamp_hud_overlays(
             cv2.putText(hud_layer, lvl, pos, cv2.FONT_HERSHEY_DUPLEX, f_scale, (8, 8, 10, 255), 3, cv2.LINE_AA)
             cv2.putText(hud_layer, lvl, pos, cv2.FONT_HERSHEY_DUPLEX, f_scale, (250, 250, 252, 255), 1, cv2.LINE_AA)
 
-    # 2. Bottom serial '#16171 2' or price '$5.00M' (80% chance)
-    if rng.random() < 0.82:
-        is_price = rng.random() < 0.45
+    # 2. Bottom serial '#16171 2' or price '$5.00M' / '???' (84% chance)
+    if rng.random() < 0.84:
+        is_price = rng.random() < 0.50
         if is_price:
-            txt = rng.choice(["$5.00M", "$400.8K", "$590.1K", "$64,800", "$1.25M", "$85.0K"])
+            txt = rng.choice(["$5.00M", "$400.8K", "$590.1K", "$64,800", "$1.25M", "$85.0K", "$38,989", "???"])
             fg_col = (95, 248, 45, 255)
         else:
             txt = f"#{rng.randint(100, 29999)}"
@@ -455,6 +455,19 @@ def compute_pixel_features(rgb: np.ndarray, bg_rows: np.ndarray, has_tile_frame:
     # Neutral white/grey glyph indicator (high lum, low saturation)
     white_glyph = np.clip((lum - 0.55) * 2.2, 0.0, 1.0) * (1.0 - sat)
 
+    # Weapon outline / boundary gradient features (detects glass domes & dark silhouettes against smooth BG)
+    gx_r = cv2.Sobel(diff[:, :, 0], cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy_r = cv2.Sobel(diff[:, :, 0], cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    gx_g = cv2.Sobel(diff[:, :, 1], cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy_g = cv2.Sobel(diff[:, :, 1], cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    gx_b = cv2.Sobel(diff[:, :, 2], cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy_b = cv2.Sobel(diff[:, :, 2], cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    edge_mag = np.sqrt(gx_r * gx_r + gy_r * gy_r + gx_g * gx_g + gy_g * gy_g + gx_b * gx_b + gy_b * gy_b)
+    edge_max5 = cv2.dilate(edge_mag, k5)
+    dist_max5 = cv2.dilate(dist_l2, k5)
+    tile_lum_med = float(np.median(lum))
+    dark_tile_flag = np.full((h, w), 1.0 if tile_lum_med < 0.30 else 0.0, dtype=np.float32)
+
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     nx = xx / max(w - 1, 1)
     ny = yy / max(h - 1, 1)
@@ -494,6 +507,10 @@ def compute_pixel_features(rgb: np.ndarray, bg_rows: np.ndarray, has_tile_frame:
             lum_std5,
             stroke_halo,
             white_glyph,
+            edge_mag,
+            edge_max5,
+            dist_max5,
+            dark_tile_flag,
         ],
         axis=2,
     )
@@ -516,11 +533,11 @@ def train_models() -> None:
     X_sr_list: list[np.ndarray] = []
     y_sr_list: list[np.ndarray] = []
 
-    print("2. Synthesizing 220 multi-rarity in-game HUD tiles & extracting training features...")
-    for idx in range(220):
+    print("2. Synthesizing 300 multi-rarity in-game HUD tiles (including locked/dark & boundary-focused) & extracting training features...")
+    for idx in range(300):
         rgb_hi, alpha_hi = sprites[idx % len(sprites)]
         theme = themes[idx % len(themes)]
-        tile_sz = rng.randint(118, 168)
+        tile_sz = rng.randint(120, 176)
 
         bg_tile, border_gt = render_rarity_tile_bg(tile_sz, theme, rng)
 
@@ -539,6 +556,11 @@ def train_models() -> None:
             bg_tile.astype(np.float32) * (1.0 - weapon_layer_a[:, :, None])
             + weapon_layer_rgb.astype(np.float32) * weapon_layer_a[:, :, None]
         ).astype(np.uint8)
+
+        # Simulate darkened/locked inventory tile on 32% of in-game tiles before stamping bright HUD '?' / '???'
+        if theme != "black_hsvalues" and rng.random() < 0.32:
+            dim_factor = rng.uniform(0.36, 0.56)
+            comp = np.clip(comp.astype(np.float32) * dim_factor, 0, 255).astype(np.uint8)
 
         if theme != "black_hsvalues":
             comp, hud_gt = stamp_hud_overlays(comp, rng)
@@ -606,13 +628,13 @@ def train_models() -> None:
     X_val_s = scaler.transform(X_val)
 
     mlp = MLPClassifier(
-        hidden_layer_sizes=(80, 40),
+        hidden_layer_sizes=(96, 48),
         activation="relu",
-        max_iter=160,
+        max_iter=220,
         batch_size=512,
         learning_rate_init=0.0015,
         early_stopping=True,
-        n_iter_no_change=12,
+        n_iter_no_change=15,
         random_state=42,
     )
     mlp.fit(X_tr_s, y_tr)

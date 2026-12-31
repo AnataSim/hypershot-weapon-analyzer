@@ -14,7 +14,7 @@ interface CutoutModelData {
 
 const CUTOUT_MODEL = cutoutModelRaw as CutoutModelData;
 
-const WORK_GRID = 160;
+const WORK_GRID = 192;
 const OUTPUT_SIZE = 384;
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -305,7 +305,7 @@ function evaluateCutoutNeuralNet(
   h: number,
   bgRows: Float32Array,
   hasTileFrame: boolean
-): { pBg: Float32Array; pHud: Float32Array; pWeapon: Float32Array; distL2: Float32Array; lum: Float32Array } {
+): { pBg: Float32Array; pHud: Float32Array; pWeapon: Float32Array; distL2: Float32Array; lum: Float32Array; edgeMag: Float32Array } {
   const n = w * h;
   const distL2 = new Float32Array(n);
   const maxAbs = new Float32Array(n);
@@ -358,6 +358,33 @@ function evaluateCutoutNeuralNet(
   const lumSqMean5 = boxMean2D(lumSq, w, h, 2);
   const { min: lumMin5, max: lumMax5 } = boxMinMax2D(lum, w, h, 2);
 
+  // Sobel 3x3 outline edge magnitude on normalized BG-subtracted channels (matches OpenCV Sobel * 0.25)
+  const edgeMag = new Float32Array(n);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      let sumSq = 0;
+      for (const ch of [diffR, diffG, diffB]) {
+        const tl = ch[(y - 1) * w + (x - 1)];
+        const tc = ch[(y - 1) * w + x];
+        const tr = ch[(y - 1) * w + (x + 1)];
+        const ml = ch[y * w + (x - 1)];
+        const mr = ch[y * w + (x + 1)];
+        const bl = ch[(y + 1) * w + (x - 1)];
+        const bc = ch[(y + 1) * w + x];
+        const br = ch[(y + 1) * w + (x + 1)];
+        const gx = ((tr + 2 * mr + br) - (tl + 2 * ml + bl)) * 0.25;
+        const gy = ((bl + 2 * bc + br) - (tl + 2 * tc + tr)) * 0.25;
+        sumSq += gx * gx + gy * gy;
+      }
+      edgeMag[i] = Math.sqrt(sumSq);
+    }
+  }
+  const { max: edgeMax5 } = boxMinMax2D(edgeMag, w, h, 2);
+  const { max: distMax5 } = boxMinMax2D(distL2, w, h, 2);
+  const lumSorted = Array.from(lum).sort((a, b) => a - b);
+  const darkTileFlag = (lumSorted[lumSorted.length >> 1] ?? 0.4) < 0.30 ? 1.0 : 0.0;
+
   const { mean, scale, coefs, intercepts } = CUTOUT_MODEL;
   const [w0, w1, w2] = coefs;
   const [b0, b1, b2] = intercepts;
@@ -368,7 +395,8 @@ function evaluateCutoutNeuralNet(
   const pHud = new Float32Array(n);
   const pWeapon = new Float32Array(n);
 
-  const feat = new Float64Array(24);
+  const featCount = CUTOUT_MODEL.featureCount || 28;
+  const feat = new Float64Array(featCount);
   const h0 = new Float64Array(h0Len);
   const h1 = new Float64Array(h1Len);
   const tileFlag = hasTileFrame ? 1.0 : 0.0;
@@ -412,14 +440,20 @@ function evaluateCutoutNeuralNet(
       feat[21] = lumStd5;
       feat[22] = strokeHalo;
       feat[23] = whiteGlyph;
+      if (featCount >= 28) {
+        feat[24] = edgeMag[i];
+        feat[25] = edgeMax5[i];
+        feat[26] = distMax5[i];
+        feat[27] = darkTileFlag;
+      }
 
-      for (let k = 0; k < 24; k++) {
+      for (let k = 0; k < featCount; k++) {
         feat[k] = (feat[k] - mean[k]) / (scale[k] || 1.0);
       }
 
       for (let j = 0; j < h0Len; j++) {
         let s = b0[j];
-        for (let k = 0; k < 24; k++) s += feat[k] * w0[k][j];
+        for (let k = 0; k < featCount; k++) s += feat[k] * w0[k][j];
         h0[j] = s > 0 ? s : 0;
       }
 
@@ -449,7 +483,7 @@ function evaluateCutoutNeuralNet(
     }
   }
 
-  return { pBg, pHud, pWeapon, distL2, lum };
+  return { pBg, pHud, pWeapon, distL2, lum, edgeMag };
 }
 
 function dilateBinary(mask: Uint8Array, w: number, h: number, radius: number): Uint8Array {
@@ -700,7 +734,7 @@ export async function convertWeaponImageToCleanCutout(
       gridRgb[i * 3 + 2] = gridRawBuf[i * gridCh + 2];
     }
     const { bgRows, frameMask, hasTileFrame } = estimateTileFrameAndRowBg(gridRgb, gridW, gridH);
-    const { pHud, pWeapon, distL2, lum } = evaluateCutoutNeuralNet(
+    const { pBg, pHud, pWeapon, distL2, lum, edgeMag } = evaluateCutoutNeuralNet(
       gridRgb,
       gridW,
       gridH,
@@ -772,10 +806,10 @@ export async function convertWeaponImageToCleanCutout(
             const mx = Math.max(r, g, b);
             const mn = Math.min(r, g, b);
             const pxSat = mx > 1 ? (mx - mn) / mx : 0;
-            if (lum[i] > 0.56 && pxSat < 0.22) {
+            if (lum[i] > 0.48 && pxSat < 0.22) {
               qCand[i] = 1;
             }
-            if (lum[i] > 0.28 && pxSat < 0.26) {
+            if (lum[i] > 0.26 && pxSat < 0.26) {
               qHalo[i] = 1;
             }
           }
@@ -825,9 +859,8 @@ export async function convertWeaponImageToCleanCutout(
             for (const p of comp) centerQuestionMask[p] = 1;
           }
         }
-        // Grow unconditionally by ~2% so the entire anti-aliased gray rim of '?' is inside the mask
-        // and never sampled as a clean weapon edge during inpainting
-        const qRad = Math.max(2, Math.round(Math.min(gridW, gridH) * 0.018));
+        // Grow by ~2.5% so the entire 3D-shaded rim of '?' is inside the mask
+        const qRad = Math.max(3, Math.round(Math.min(gridW, gridH) * 0.025));
         const nearQ = dilateBinary(centerQuestionMask, gridW, gridH, qRad);
         for (let i = 0; i < gridW * gridH; i++) {
           if (nearQ[i] && (qHalo[i] || lum[i] > 0.22)) {
@@ -903,12 +936,23 @@ export async function convertWeaponImageToCleanCutout(
     // Slightly dilate HUD mask by 1px on work grid to erase anti-aliased black text outline fringes
     const expandedHud = hasTileFrame ? dilateBinary(hudMask, gridW, gridH, 1) : hudMask;
 
-    // Exterior background flood-fill from borders + frameMask so interior dark gunmetal stays opaque!
+    // Outline-guided exterior background flood-fill:
+    // Use neural pBg/pWeapon + Sobel outline barrier so translucent glass domes & dark shadows are preserved
+    let avgTileLum = 0;
+    for (let i = 0; i < gridW * gridH; i++) avgTileLum += lum[i];
+    avgTileLum /= Math.max(1, gridW * gridH);
+    const isDimmedTile = hasTileFrame && avgTileLum < 0.30;
+
     const bgCandidate = new Uint8Array(gridW * gridH);
-    const bgDistThresh = hasTileFrame ? 0.095 : 0.068;
+    const bgDistThresh = isDimmedTile ? 0.056 : hasTileFrame ? 0.088 : 0.068;
     for (let i = 0; i < gridW * gridH; i++) {
-      if (frameMask[i] || expandedHud[i] || (distL2[i] < bgDistThresh && pWeapon[i] < 0.62)) {
+      if (frameMask[i] || expandedHud[i]) {
         bgCandidate[i] = 1;
+      } else {
+        const isOutlineBarrier = edgeMag[i] > 0.13 && pWeapon[i] > 0.32;
+        if (!isOutlineBarrier && pBg[i] > pWeapon[i] && distL2[i] < bgDistThresh && pWeapon[i] < 0.56) {
+          bgCandidate[i] = 1;
+        }
       }
     }
 
@@ -961,6 +1005,23 @@ export async function convertWeaponImageToCleanCutout(
 
     const cleanGridFg = filterConnectedWeaponComponents(rawFg, gridW, gridH, hasTileFrame);
 
+    // 1px Morphological Closing on silhouette (fills 1px jagged notches/pinholes inside weapon outline)
+    const closedFg = new Uint8Array(cleanGridFg);
+    for (let y = 1; y < gridH - 1; y++) {
+      for (let x = 1; x < gridW - 1; x++) {
+        const i = y * gridW + x;
+        if (cleanGridFg[i] || frameMask[i] || expandedHud[i] || centerQuestionMask[i]) continue;
+        let nCount = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (cleanGridFg[(y + dy) * gridW + (x + dx)]) nCount++;
+          }
+        }
+        if (nCount >= 5) closedFg[i] = 1;
+      }
+    }
+    cleanGridFg.set(closedFg);
+
     // For any '?' pixel: ONLY keep & inpaint it if it bridges the weapon body (weapon pixels on opposite sides);
     // parts of '?' sticking out into empty space stay erased (cleanGridFg = 0)
     const baseCleanFg = new Uint8Array(cleanGridFg);
@@ -1008,7 +1069,7 @@ export async function convertWeaponImageToCleanCutout(
           }
         }
         if (touchesBg) {
-          const ramp = clamp((distL2[i] - 0.035) / 0.16, 0.18, 1.0);
+          const ramp = clamp((distL2[i] - 0.025) / 0.14, 0.25, 1.0);
           gridAlpha[i] = Math.round(ramp * 255);
         } else {
           gridAlpha[i] = 255;
@@ -1016,8 +1077,29 @@ export async function convertWeaponImageToCleanCutout(
       }
     }
 
-    // Upsample alpha mask smoothly to full source resolution (sw x sh) with bicubic + contour crispness curve
-    const { data: upsampledAlphaBuf, info: alphaInfo } = await sharp(Buffer.from(gridAlpha), {
+    // Gentle 3x3 silhouette anti-aliasing on gridAlpha so outer weapon contour is silky smooth (never jagged)
+    const smoothGridAlpha = new Uint8Array(gridAlpha);
+    for (let y = 1; y < gridH - 1; y++) {
+      for (let x = 1; x < gridW - 1; x++) {
+        const i = y * gridW + x;
+        let hasEdge = false;
+        let sum = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const ni = (y + dy) * gridW + (x + dx);
+            if (gridAlpha[ni] !== gridAlpha[i]) hasEdge = true;
+            const wgt = dx === 0 && dy === 0 ? 4 : dx === 0 || dy === 0 ? 2 : 1;
+            sum += gridAlpha[ni] * wgt;
+          }
+        }
+        if (hasEdge) {
+          smoothGridAlpha[i] = Math.round(sum / 16);
+        }
+      }
+    }
+
+    // Upsample alpha mask smoothly to full source resolution (sw x sh) with bicubic + smooth contour curve
+    const { data: upsampledAlphaBuf, info: alphaInfo } = await sharp(Buffer.from(smoothGridAlpha), {
       raw: { width: gridW, height: gridH, channels: 1 }
     })
       .resize(sw, sh, { fit: "fill", kernel: "cubic" })
@@ -1037,8 +1119,8 @@ export async function convertWeaponImageToCleanCutout(
       for (let x = 0; x < sw; x++) {
         const i = y * sw + x;
         const rawA = upsampledAlphaBuf[i * alphaStride] / 255.0;
-        // Smooth vector-like alpha contour curve: eliminates low-res stair-step jaggies
-        const crispA = clamp((rawA - 0.39) / 0.26, 0.0, 1.0);
+        // Smooth anti-aliased contour transition (eliminates jagged stair-steps)
+        const crispA = clamp((rawA - 0.34) / 0.38, 0.0, 1.0);
         const aByte = Math.round(crispA * 255);
         cleanAlphaFull[i] = aByte;
 
